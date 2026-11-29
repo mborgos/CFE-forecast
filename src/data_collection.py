@@ -91,11 +91,9 @@ def main():
     pass
 
 
-# provider, provider code, bbox (nlat, slat, wlon, elon) from CarbonCast src/weather/ds084.1_control.ctl
 
-
-REGIONS_DATA_MAP = {
-    # --- US (EIA-930 balancing authorities) ---
+# --- US (EIA-930 balancing authorities) ---
+US_REGIONS_DATA_MAP = {
     "CISO":  RegionData(provider="eia", code="CISO", bbox=Bounding_box(nlat=42, slat=32, wlon=-124.75, elon=-113.5),     tz="US/Pacific"),
     "PJM":   RegionData(provider="eia", code="PJM",  bbox=Bounding_box(nlat=43, slat=34.25, wlon=-91, elon=-73.5),       tz="US/Eastern"),
     "ERCO":  RegionData(provider="eia", code="ERCO", bbox=Bounding_box(nlat=36.5, slat=25.25, wlon=-104.5, elon=-93.25), tz="US/Central"),
@@ -106,7 +104,11 @@ REGIONS_DATA_MAP = {
     "MISO":  RegionData(provider="eia", code="MISO", bbox=Bounding_box(nlat=50, slat=28.5, wlon=-107.75, elon=-81.75),   tz="US/Eastern"),
     "SWPP":  RegionData(provider="eia", code="SWPP", bbox=Bounding_box(nlat=49.5, slat=30.25, wlon=-107.75, elon=-89.5), tz="US/Central"),
     "SOCO":  RegionData(provider="eia", code="SOCO", bbox=Bounding_box(nlat=35.5, slat=29.25, wlon=-90.5, elon=-80.25),  tz="US/Central"),
-    # --- Europe (ENTSO-E areas) ---
+
+}
+
+# --- Europe (ENTSO-E areas) ---
+EU_REGIONS_DATA_MAP = {
     "DE":     RegionData(provider="entsoe", code="DE",   bbox=Bounding_box(nlat=55.25, slat=47.25, wlon=5.75, elon=15),    tz="CET", flow_zones=("DE_LU",)),
     "NL":     RegionData(provider="entsoe", code="NL",   bbox=Bounding_box(nlat=53.5, slat=50.75, wlon=3.25, elon=7),      tz="CET"),
     "ES":     RegionData(provider="entsoe", code="ES",   bbox=Bounding_box(nlat=43.75, slat=36, wlon=-9.25, elon=3.5),     tz="CET"),
@@ -116,12 +118,17 @@ REGIONS_DATA_MAP = {
     "BE":     RegionData(provider="entsoe", code="BE",   bbox=Bounding_box(nlat=51.5, slat=49.5, wlon=2.5, elon=6.25),     tz="CET"),
     "FI":     RegionData(provider="entsoe", code="FI",   bbox=Bounding_box(nlat=70, slat=59.75, wlon=20.5, elon=31.5),     tz="EET"),
     "DK-DK2": RegionData(provider="entsoe", code="DK_2", bbox=Bounding_box(nlat=57.75, slat=54.75, wlon=7.25, elon=11.25), tz="CET"),
-    # --- Australia (NEM regions via Open Electricity) ---
+
+}
+
+# --- Australia (NEM regions via Open Electricity) ---
+AUSTRALIA_REGIONS_DATA_MAP = {
     "AUS_QLD": RegionData(provider="openelectricity", code="QLD1", bbox=Bounding_box(nlat=-8.75, slat=-29.75, wlon=137.5, elon=154),  tz="Australia/Brisbane"),
     "AUS_NSW": RegionData(provider="openelectricity", code="NSW1", bbox=Bounding_box(nlat=-34.75, slat=-36.5, wlon=148.25, elon=150), tz="Australia/Sydney"),
     "AUS_SA":  RegionData(provider="openelectricity", code="SA1",  bbox=Bounding_box(nlat=-25.5, slat=-38.5, wlon=128.5, elon=141.5), tz="Australia/Adelaide"),
-
 }
+
+REGIONS_DATA_MAP = US_REGIONS_DATA_MAP | EU_REGIONS_DATA_MAP | AUSTRALIA_REGIONS_DATA_MAP
 
 REGION_NAMES = DOWNLOADED_REGIONS or list(REGIONS_DATA_MAP)
 for _region in REGION_NAMES:
