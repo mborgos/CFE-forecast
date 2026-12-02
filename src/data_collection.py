@@ -20,6 +20,8 @@ from abc import ABC, abstractmethod
 
 import click
 
+from utils import ROOT     # the repository folder: config.env and data/ are there, wherever the script is run from
+
 @dataclass
 class Bounding_box:
     nlat: float
@@ -34,7 +36,7 @@ class RegionData:
     bbox: Bounding_box
     tz: str
 
-load_dotenv('config.env')
+load_dotenv(ROOT / "config.env")
 
 DOWNLOADED_REGIONS = [r.strip() for r in os.environ.get("DOWNLOADED_REGIONS", "").split(",") if r.strip()]   # comma separated, empty = all regions
 START  = os.environ.get("START", "2024-01-01")
@@ -49,7 +51,8 @@ GFS_SOURCE     = "aws"           # "aws" (>= 2021-02-26, no account) or "gdex_lo
 GFS_RESOLUTION = os.environ.get("GFS_RESOLUTION", "0p25")          # "0p25" like the paper; "0p50"/"1p00" are 4x/16x smaller downloads
 GFS_WORKERS    = 8               # parallel HTTP downloads
 
-OUT_DIR = Path(os.environ.get("OUT_DIR", "data"))     # files go to <OUT_DIR>/<REGION>/, like CarbonCast's data/<REGION>/
+OUT_DIR = ROOT / os.environ.get("OUT_DIR", "data")    # files go to <OUT_DIR>/<REGION>/, like CarbonCast's data/<REGION>/;
+                                                      # a relative OUT_DIR is in the repository folder, an absolute one is kept
 RUN_RETRIES = 3                                       # attempts per daily GFS run
 
 def region_dir(region: str) -> Path:
@@ -604,4 +607,5 @@ def weather():
         wfc = shift_to_model_input(agg)
         wfc.to_csv(outs[region] / f"{region}_weather_forecast.csv")
 
-main()
+if __name__ == "__main__":
+    main()
