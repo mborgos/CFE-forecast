@@ -1,7 +1,7 @@
 # Probabilistic %CFE forecasting
 ## Install
 
-Python 3.10 or newer.
+Python 3.12 or newer (the pinned numpy needs it).
 
 ```bash
 pip install -r requirements.txt
@@ -10,7 +10,7 @@ On macOS, XGBoost also needs the OpenMP runtime: `brew install libomp`.
 
 ## Data collection
 
-`data_collection.py` downloads, for one or many regions:
+`src/data_collection.py` downloads, for one or many regions:
 
 - **electricity**: hourly generation per source from EIA (US), ENTSO-E (Europe) and
   Open Electricity (Australia), plus carbon intensity and emissions files;
@@ -21,7 +21,7 @@ CarbonCast (https://github.com/carbonfirst/CarbonCast) was used as a reference w
 
 ### Configure
 
-To download the data create a `config.env` file next to the script (or set the same names as environment variables):
+To download the data create a `config.env` file in the repository folder, next to `config_template.env` (or set the same names as environment variables):
 
 ```
 EIA_API_KEY=...                 # US regions (https://www.eia.gov/opendata/)
@@ -30,7 +30,7 @@ OPENELECTRICITY_API_KEY=...     # Australian regions (https://platform.openelect
 DOWNLOADED_REGIONS=CISO,DE,PL   # comma separated; empty = all 22 regions
 START=2026-01-01                # first day
 END=2026-01-31                  # last day
-OUT_DIR=data                    # default: data (relative to where you run the script)
+OUT_DIR=data                    # default: data, in the repository folder (the forecast scripts read data/)
 GFS_RESOLUTION=0p25             # 0p25, 0p50 or 1p00
 ```
 
@@ -44,15 +44,21 @@ Created `config.env` is for the data downloading purpose only.
 ### Run
 
 ```bash
-python data_collection.py electricity
-python data_collection.py weather
+python src/data_collection.py electricity
+python src/data_collection.py weather
 ```
 
 Failed requests are retried, and finished days are cached, so after an interruption run the same command.
 
+## Forecasting code
+
+The scripts, `data_collection.py` included, are in `src/`, run as `python src/<script>.py`. They find `config.env`, `data/` and `results/` in the repository folder wherever they are run from. Each forecasting script keeps its own models; what they share is in two modules:
+- `src/utils.py`: the settings every script uses (forecast horizon, test and validation months, quantiles, `SPECIAL_REGION`), loading the %CFE series and the GFS weather (with the repairs below), the forecast windows, the naive baselines, the scores, and the command-line and output helpers;
+- `src/plots.py`: the figure style, one fixed colour per model, and the charts the scripts share.
+
 ## 7-day baseline
 
-`cfe_7day_baseline.py` sets the bar for 7-day forecasts of the carbon-free energy share (%CFE). It reads the `<REGION>_lifecycle_emissions.csv` files that `data_collection.py electricity` writes to `data/`, and scores every region it finds. It does not use the weather.
+`src/cfe_7day_baseline.py` sets the bar for 7-day forecasts of the carbon-free energy share (%CFE). It reads the `<REGION>_lifecycle_emissions.csv` files that `data_collection.py electricity` writes to `data/`, and scores every region it finds. It does not use the weather.
 
 Models, all trained on historical lags only:
  
@@ -66,7 +72,7 @@ The last 6 months of the data are the test period and the 6 months before are fo
 
 ### Run
 ```bash
-python cfe_7day_baseline.py
+python src/cfe_7day_baseline.py
 ```
 
 **Settings.** Command-line options:
@@ -75,12 +81,43 @@ python cfe_7day_baseline.py
 - `--models xgboost lightgbm lightgbm-quantile`: the learned models to run (default: all three). 
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
 
-Everything else (forecast horizon, test and validation months, model parameters, quantiles) is set by the constants at the top of `cfe_7day_baseline.py`
+The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are constants at the top of `src/utils.py`, shared by every script; the model parameters are at the top of `src/cfe_7day_baseline.py`.
 
 **Output:** tables in the terminal. In `results/cfe_7day_baseline/`:
 - `scores_by_day.csv`: MAE, RMSE and bias for each region, model and forecast day;
 - `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model (plus the LightGBM 10th and 90th percentiles);
 - `quantile_scores_by_day.csv`: for LightGBM quantile, the pinball loss of each quantile and the coverage and width of the 80% interval;
-- three figures: an example forecast and the error by hour ahead for one region (`REGION` at the top of the file, if it is among those scored), and the error of every region.
+- three figures: an example forecast and the error by hour ahead for one region (`SPECIAL_REGION` in `src/utils.py`, if it is among those scored), and the error of every region.
 
+## 7-day XGBoost with weather
+
+`src/cfe_7day_weather.py` adds the GFS forecasts that `data_collection.py weather` writes to the baseline's XGBoost. It keeps the same target, the same two models, parameters, training windows and early stopping, and adds 11 inputs on top of the 46 lag features:
+
+- **weather at the target hour** (5): forecast wind speed, temperature, dew point, solar radiation and precipitation;
+- **weather against the last 7 days** (5): each of those minus its mean at the same hour of day over the 7 days of history. For the history it uses each day's own run at leads 0-23;
+- **forecast lead** (1): hours from the run to the target time.
+
+It fits the lag-only XGBoost again in the same run and scores both, with the two naive baselines, on the same test windows.
+
+**Which run each forecast uses.** It follows CarbonCast's convention: a forecast starting on day D uses the 00 UTC GFS run of day D, whose leads 0-167 cover the 7 days exactly. That run is published about 4-5 hours after 00 UTC, so the scores are slightly optimistic compared with a forecast issued at 00 UTC in real time. Training forecasts start at every hour, so their last hours fall past lead 167 and have no weather (missing values, which XGBoost handles).
+
+**Repairs, done when loading** (by `utils.load_weather`, for every script that uses the weather). The data files are not changed.
+- Solar radiation and precipitation come from GFS as alternating 3- and 6-hour averages (totals). The 6-hour values are turned into 3-hour ones.
+- A run missing from the download, which `data_collection.py` fills with the previous day's run (24 h off), is treated as missing.
+
+It reads `weather_data/<REGION>_aggregated_weather_data.csv`, whose timestamps are the times the forecasts are for. `<REGION>_weather_forecast.csv` holds the same numbers labelled one day early, in CarbonCast's model-input format.
+
+```bash
+python src/cfe_7day_weather.py                       # every region with electricity and weather data
+python src/cfe_7day_weather.py --regions CISO DE     # --start, --end and --save-forecasts as in the baseline
+```
+
+**Output:** tables in the terminal. In `results/cfe_7day_weather/`:
+- `scores_by_day.csv`;
+- `all_regions_mae.png` and, for `SPECIAL_REGION`, `<REGION>_example_forecast.png` (on the region's local time), as in the baseline;
+- in `by_region/`, for every region:
+  - `<REGION>_error_by_hour.png`: error by hour ahead, with the target's time of day in UTC and local time under the axis;
+  - `<REGION>_error_by_hour_of_day.png`: error by the local hour of day of the target, all 7 forecast days together;
+- `all_regions_error_by_hour_of_day.png` (one panel per region: 7-day mean and both XGBoost models) and `mae_by_hour_of_day.csv` (every region and model). Time zones are those in `data_collection.py`, except MISO, which is shown in Central time;
+- for `SPECIAL_REGION`, `<REGION>_weather_importance.csv`: each weather feature's share of the total gain.
 
