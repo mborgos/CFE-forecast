@@ -30,6 +30,7 @@ QUANTILES = [0.1, 0.5, 0.9]         # quantile forecasts: the median is the poin
 HORIZON_HOURS = 24 * HORIZON_DAYS # hours to predict
 HISTORY_HOURS = 24 * 7 # hours of history each forecast is given
 DAY_LABELS = [f"day {k}" for k in range(1, HORIZON_DAYS + 1)] + ["all"]
+INTERVAL = round((QUANTILES[-1] - QUANTILES[0]) * 100)    # % of actuals the lowest-to-highest quantile interval should hold
 
 ROOT = Path(__file__).resolve().parents[1]     # the repository
 DATA_DIR = ROOT / "data"            # where data_collection.py writes
@@ -207,6 +208,26 @@ def take(values: np.ndarray, *index: np.ndarray) -> np.ndarray:
     out[~ok] = np.nan
     return out
 
+# Which run a forecast uses (CarbonCast's convention): a forecast starting on day D uses the 00 UTC run of
+# day D, published about 4-5 hours later, so slightly before it could be had for a forecast issued at 00 UTC.
+
+def forecast_leads(starts: pd.DatetimeIndex) -> np.ndarray:
+    """(forecast, hour ahead): hours from the 00 UTC run of each start's day to each target time."""
+    return starts.hour.to_numpy()[:, None] + np.arange(HORIZON_HOURS)
+
+def forecast_weather(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
+    """(forecast, hour ahead, variable): the forecast for each target time from the 00 UTC run of the start's
+    day; NaN where that run is missing or ends before the target (a start after 00 UTC)."""
+    run = ((starts.normalize() - weather.first_run) // pd.Timedelta(days=1)).to_numpy()
+    return take(weather.runs, run[:, None], forecast_leads(starts))
+
+def past_weather(weather: Weather, starts: pd.DatetimeIndex, hours: int) -> np.ndarray:
+    """(forecast, hour, variable): the weather over the `hours` hours before each start, from each day's own
+    run at leads 0-23, the closest thing to observed weather in the files; NaN where there is none."""
+    own_run = weather.runs[:, :24].reshape(-1, weather.runs.shape[-1])     # row h: hour h after the first run
+    start_hour = ((starts - weather.first_run) // pd.Timedelta(hours=1)).to_numpy()
+    return take(own_run, start_hour[:, None] + np.arange(-hours, 0))
+
 
 # --- Local time -------------------------------------------------------------------------------
 # Time zone of each region's clock, for the local times in tables and figures: the zones data_collection.py
@@ -243,10 +264,36 @@ def score_quantiles(actual: np.ndarray, quantiles: np.ndarray) -> pd.DataFrame:
         diff = a - q[..., j]
         rows[f"pinball q{alpha:g}"] = per_day(np.maximum(alpha * diff, (alpha - 1) * diff))
     lo, hi = q[..., 0], q[..., -1]
-    level = round((QUANTILES[-1] - QUANTILES[0]) * 100)
-    rows[f"{level}% coverage (%)"] = per_day(((a >= lo) & (a <= hi)) * 100.0)
-    rows[f"{level}% width"] = per_day(hi - lo)
+    rows[f"{INTERVAL}% coverage (%)"] = per_day(((a >= lo) & (a <= hi)) * 100.0)
+    rows[f"{INTERVAL}% width"] = per_day(hi - lo)
     return pd.DataFrame(rows, index=DAY_LABELS).T
+
+def quantile_summary(all_q: pd.DataFrame) -> pd.DataFrame:
+    """all_q: score_quantiles by (region, model, metric). One row per region and their mean: for each model,
+    over the 7-day window, the mean pinball loss of its quantiles and the coverage and width of its interval."""
+    q = all_q["all"].unstack(["model", "metric"])
+    models = list(all_q.index.get_level_values("model").unique())
+    pinball = [f"pinball q{alpha:g}" for alpha in QUANTILES]
+    table = pd.concat({"mean pinball (pp)": pd.DataFrame({m: q[m][pinball].mean(axis=1) for m in models}),
+                       f"{INTERVAL}% coverage (%)": pd.DataFrame({m: q[(m, f"{INTERVAL}% coverage (%)")] for m in models}),
+                       f"{INTERVAL}% width (pp)": pd.DataFrame({m: q[(m, f"{INTERVAL}% width")] for m in models})}, axis=1)
+    table.loc["mean over regions"] = table.mean()
+    return table
+
+def calibrate_quantiles(cal_actual: np.ndarray, cal_quantiles: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
+    """quantiles (forecast, hour ahead, quantile), each quantile other than the median shifted, separately for
+    each forecast day, so that on the calibration forecasts (cal_actual, cal_quantiles: the same model's
+    forecasts of an earlier period) the share of actuals below it is its level: q + the alpha-quantile of
+    actual - q over every calibration hour of that forecast day. The median, the point forecast, is kept,
+    and no other quantile crosses it."""
+    errors = (cal_actual[..., None] - cal_quantiles).reshape(len(cal_actual), HORIZON_DAYS, 24, len(QUANTILES))
+    shift = np.array([[0.0 if alpha == 0.5 else np.quantile(errors[:, k, :, j], alpha) for j, alpha in enumerate(QUANTILES)]
+                      for k in range(HORIZON_DAYS)])                         # (forecast day, quantile)
+    shifted = np.clip(quantiles + np.repeat(shift, 24, axis=0), 0, 100)
+    mid = QUANTILES.index(0.5)
+    median = quantiles[..., mid:mid + 1]
+    return np.concatenate([np.sort(np.minimum(shifted[..., :mid], median), axis=-1), median,
+                           np.sort(np.maximum(shifted[..., mid + 1:], median), axis=-1)], axis=-1)
 
 def error_by_hour_of_day(region: str, starts: pd.DatetimeIndex, actual: np.ndarray, forecasts: dict[str, np.ndarray]) -> pd.DataFrame:
     """MAE (pp) by model (rows) and local hour of day of the target time, 0-23 (columns): every test
@@ -307,19 +354,49 @@ def save_table(table: pd.DataFrame, path: Path, **to_csv):
     table.to_csv(path, **to_csv)
     print("saved", shown_path(path))
 
+TABLE_KEYS = ["forecast start", "target time", "hours ahead", "actual"]     # the columns of a forecast table before the models'
+
+def quantile_column(model: str, alpha: float) -> str:
+    """The column of a forecast table that holds a model's quantile alpha: the model's own column for the median."""
+    return model if alpha == 0.5 else f"{model} q{alpha:g}"
+
 def forecast_table(starts: pd.DatetimeIndex, actual: np.ndarray, forecasts: dict[str, np.ndarray],
-                   quantiles: np.ndarray | None = None, quantile_model: str = "LightGBM quantile") -> pd.DataFrame:
+                   quantiles: dict[str, np.ndarray] | None = None) -> pd.DataFrame:
     """Every forecast, one row per forecast start and hour ahead: the actual %CFE and one column per model.
-    quantiles: optional (n, HORIZON_HOURS, len(QUANTILES)) forecasts of quantile_model, whose quantiles other
-    than the median are added as "<quantile_model> q0.1", ..."""
+    quantiles: optional {model: (n, HORIZON_HOURS, len(QUANTILES))}, whose quantiles other than the median
+    are added as "<model> q0.1", ..."""
     table = pd.DataFrame({"forecast start": np.repeat(starts, HORIZON_HOURS),
                           "target time": (starts.values[:, None] + np.arange(HORIZON_HOURS).astype("timedelta64[h]")).ravel(),
                           "hours ahead": np.tile(np.arange(1, HORIZON_HOURS + 1), len(starts)),
                           "actual": actual.ravel()})
     for name, forecast in forecasts.items():
         table[name] = forecast.ravel()
-    if quantiles is not None:
+    for model, q in (quantiles or {}).items():
         for j, alpha in enumerate(QUANTILES):
             if alpha != 0.5:
-                table[f"{quantile_model} q{alpha:g}"] = quantiles[..., j].ravel()
+                table[quantile_column(model, alpha)] = q[..., j].ravel()
     return table
+
+def load_saved_forecasts(script: str, region: str, starts: pd.DatetimeIndex,
+                         actual: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """The test forecasts that `python src/<script>.py --save-forecasts` saved for the region (a forecast_table in
+    RESULTS_DIR/<script>/forecasts): every model's as (forecast, hour ahead), and, for the models saved with all
+    their quantiles, those as (forecast, hour ahead, quantile). Nothing when the file is missing. Stops when the
+    file is for other test windows than starts and actual (another --start or --end, or other data)."""
+    path = RESULTS_DIR / script / "forecasts" / f"{region}_forecasts.csv"
+    if not path.exists():
+        return {}, {}
+    table = pd.read_csv(path, parse_dates=["forecast start"])
+    n = len(starts)
+    same = (len(table) == n * HORIZON_HOURS
+            and (table["forecast start"].to_numpy()[::HORIZON_HOURS] == starts.to_numpy()).all()
+            and np.allclose(table["actual"].to_numpy().reshape(n, HORIZON_HOURS), actual, atol=1e-3, equal_nan=True))
+    if not same:
+        raise SystemExit(f"{shown_path(path)} is for other test windows than these. Run "
+                         f"`python src/{script}.py --save-forecasts` again with the same data, --start and --end.")
+    column = lambda c: table[c].to_numpy().reshape(n, HORIZON_HOURS)
+    suffixes = tuple(quantile_column("", alpha) for alpha in QUANTILES if alpha != 0.5)      # " q0.1", " q0.9"
+    forecasts = {c: column(c) for c in table.columns if c not in TABLE_KEYS and not c.endswith(suffixes)}
+    quantiles = {m: np.stack([column(quantile_column(m, alpha)) for alpha in QUANTILES], axis=-1)
+                 for m in forecasts if all(quantile_column(m, alpha) in table.columns for alpha in QUANTILES)}
+    return forecasts, quantiles

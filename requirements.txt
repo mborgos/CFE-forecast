@@ -14,6 +14,6 @@ xgboost==3.2.0
 lightgbm==4.7.0
 scikit-learn==1.9.1
 matplotlib==3.11.2
-# cfe_7day_chronos.py
+# src/cfe_7day_chronos.py, src/cfe_7day_chronos_weather.py
 chronos-forecasting==2.3.2
 torch==2.15.0
