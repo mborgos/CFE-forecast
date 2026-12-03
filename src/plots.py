@@ -8,14 +8,18 @@ import numpy as np
 import pandas as pd
 
 import utils
-from utils import HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, QUANTILES, REGION_TZ, START_HOUR
+from utils import HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, INTERVAL, REGION_TZ, START_HOUR
 
 
 COLORS = {"last day": "#2a78d6", "7-day mean": "#eb6834", "XGBoost": "#1baf7a",
           "LightGBM": "#8a4fd0", "LightGBM quantile": "#d4417a",
-          "XGBoost + weather": "#6a4ce2"}     # one fixed colour per model, in every chart (the violet was checked for
-                                              # colour-blind separation against the three colours drawn with it)
-LINESTYLES: dict[str, str] = {}     # models drawn with a non-solid line (cfe_7day_chronos.py adds one); solid otherwise
+          "XGBoost + weather": "#6a4ce2",
+          "Chronos-2": "#7a6000", "Chronos-2 (7 days)": "#7a6000", "Chronos-2 small": "#881177",
+          "Chronos-2 + weather": "#005588"}
+# One fixed colour per model, in every chart. A model's calibrated intervals (cfe_7day_chronos_weather.py) are drawn
+# in the model's colour.
+COLORS |= {f"{m} (calibrated)": COLORS[m] for m in ("Chronos-2", "Chronos-2 + weather")}
+LINESTYLES = {"Chronos-2 (7 days)": "--"}       # models drawn with a non-solid line: here the same model as Chronos-2, given less history
 INK, MUTED, AXIS, GRID, SURFACE = "#52514e", "#898781", "#c3c2b7", "#e1e0d9", "#fcfcfb"
 STYLE = {
     "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
@@ -50,9 +54,8 @@ def plot_example(region: str, starts: pd.DatetimeIndex, history: np.ndarray, act
     future = pd.date_range(starts[i], periods=HORIZON_HOURS, freq="h")
     fig, ax = plt.subplots(figsize=(11, 3.8))
     if band is not None:
-        level = round((QUANTILES[-1] - QUANTILES[0]) * 100)
         ax.fill_between(future, band[i, :, 0], band[i, :, -1], color=COLORS[band_name], alpha=0.15,
-                        linewidth=0, label=f"{band_name} {level}% interval")
+                        linewidth=0, label=f"{band_name} {INTERVAL}% interval")
     ax.plot(past.append(future), np.r_[history[i], actual[i]], color=INK, label="actual")
     for name, p in forecasts.items():
         ax.plot(future, p[i], color=COLORS[name], linestyle=LINESTYLES.get(name, "-"), label=name)
