@@ -1,23 +1,17 @@
-"""Shared by the 7-day %CFE forecast scripts: the settings they all use, the electricity and GFS weather
-data, the forecast windows, the naive baselines, the scores, and the command-line and output helpers.
-The figures are in plots.py.
-
-It does not import XGBoost or LightGBM (on macOS their OpenMP runtime clashes with torch's)."""
 from collections.abc import Sequence
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple, get_type_hints
 import argparse
+import json
 
 import numpy as np
 import pandas as pd
 
-
 # --- Settings ---------------------------------------------------------------------------------
-
 # Region for which more detailed tables and figures are saved.
 # It is ignored if it is not in the list of regions selected for evaluation (look --regions parameter)
 SPECIAL_REGION = "CISO"
-
 INCLUDE_BIOMASS_AS_CFE = False      # definitions differ; keep it explicit
 CFE_SOURCES = ["nuclear", "hydro", "solar", "wind", "geothermal"] + (["biomass"] if INCLUDE_BIOMASS_AS_CFE else [])
 
@@ -34,10 +28,10 @@ DAY_LABELS = [f"day {k}" for k in range(1, HORIZON_DAYS + 1)] + ["all"]
 ROOT = Path(__file__).resolve().parents[1]     # the repository
 DATA_DIR = ROOT / "data"            # where data_collection.py writes
 RESULTS_DIR = ROOT / "results"      # each script writes to its own folder here
+CONFIG_DIR = ROOT / "configs"       # the hyperparameters of each model, <model>.json
 
 
 # --- The %CFE series --------------------------------------------------------------------------
-
 def load_cfe(region: str, cfe_sources: list[str] = CFE_SOURCES, start: str | None = None, end: str | None = None):
     """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes:
     every hour present, no gaps and no negative generation. An hour with no generation at all takes the
@@ -88,7 +82,6 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
 
 
 # --- Train, validation and test periods -------------------------------------------------------
-
 def split_dates(cfe: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
     """(val_start, test_start, test_end) of a series. The test period is its last TEST_MONTHS months,
     validation the VAL_MONTHS months before that, and training everything earlier. Test forecasts
@@ -98,9 +91,7 @@ def split_dates(cfe: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestam
     val_start = test_start - pd.DateOffset(months=VAL_MONTHS)
     return val_start, test_start, test_end
 
-
 # --- Forecast windows -------------------------------------------------------------------------
-
 def make_windows(cfe: pd.Series, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
                  start_hour: int | None = START_HOUR) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
     """One row per forecast: its start time, the 168 hours before it (history) and the 168 hours to
@@ -120,7 +111,6 @@ def make_windows(cfe: pd.Series, start: pd.Timestamp | None = None, end: pd.Time
     actual = y[start_rows[:, None] + np.arange(HORIZON_HOURS)]
     return idx[start_rows], history, actual
 
-
 # --- The two naive baselines ------------------------------------------------------------------
 # For a target hour t on forecast day k:
 #   last day:    forecast(t) = y(t - 24k)
@@ -134,7 +124,6 @@ def mean_7d(history: np.ndarray) -> np.ndarray:
     return np.tile(profile, HORIZON_DAYS)
 
 NAIVE = {"last day": last_day, "7-day mean": mean_7d}
-
 
 # --- GFS weather forecasts --------------------------------------------------------------------
 # - The files: `data_collection.py weather` writes, per region, one 168-hour block per daily 00 UTC
@@ -207,11 +196,9 @@ def take(values: np.ndarray, *index: np.ndarray) -> np.ndarray:
     out[~ok] = np.nan
     return out
 
-
 # --- Local time -------------------------------------------------------------------------------
 # Time zone of each region's clock, for the local times in tables and figures: the zones data_collection.py
 # lists, except MISO, which EIA reports in Eastern time although most of its footprint keeps Central time.
-
 REGION_TZ = {"CISO": "US/Pacific", "BPAT": "US/Pacific", "ERCO": "US/Central", "MISO": "US/Central", "SWPP": "US/Central",
              "SOCO": "US/Central", "PJM": "US/Eastern", "ISNE": "US/Eastern", "NYISO": "US/Eastern", "FPL": "US/Eastern",
              "DE": "CET", "NL": "CET", "ES": "CET", "SE": "CET", "PL": "CET", "FR": "CET", "BE": "CET", "DK-DK2": "CET",
@@ -221,9 +208,7 @@ def to_local(region: str, times) -> pd.DatetimeIndex:
     """UTC times, tz-naive as in the data, on the region's clock (UTC for a region not in REGION_TZ)."""
     return pd.DatetimeIndex(times).tz_localize("UTC").tz_convert(REGION_TZ.get(region, "UTC"))
 
-
 # --- Scores -----------------------------------------------------------------------------------
-
 def score(actual: np.ndarray, forecast: np.ndarray) -> pd.DataFrame:
     """MAE, RMSE and bias of each forecast day and of the whole window, in percentage points."""
     errors = (forecast - actual).reshape(len(actual), HORIZON_DAYS, 24)
@@ -273,27 +258,26 @@ def summary_table(all_mae: pd.DataFrame, models: list[str], learned: list[str], 
         summary[f"{name} against best naive (%)"] = (summary[name] / summary["best naive"] - 1) * 100
     return summary
 
-
 # --- Command line and output ------------------------------------------------------------------
+def date(text: str) -> str:
+    """argparse type of a date or time option: fails on anything that is not one."""
+    pd.Timestamp(text)
+    return text
 
-def settings_parser(description: str, regions: str = "every region in the data folder") -> argparse.ArgumentParser:
-    """The options of every script: --regions, --start, --end and --save-forecasts. regions: the default
-    of --regions, for the help. A script adds its own options, then calls parse_settings."""
-    def date(text):
-        pd.Timestamp(text) # fails on anything that is not a date
-        return text
-    p = argparse.ArgumentParser(description=description)
+def add_data_options(p: argparse.ArgumentParser, regions: str = "every region in the data folder"):
+    """The options of every training run: --regions, --start, --end and --save-forecasts. regions: the
+    default of --regions, for the help. check_dates checks them once parsed."""
     p.add_argument("--regions", nargs="+", metavar="REGION", help=f"regions to score (default: {regions})")
     p.add_argument("--start", type=date, metavar="DATE", help="first day of electricity data to use, e.g. 2023-01-01 (default: the first day available)")
     p.add_argument("--end", type=date, metavar="DATE", help="last day of electricity data to use, included (default: the last day available)")
-    p.add_argument("--save-forecasts", action="store_true", help="save every forecast to forecasts/<REGION>_forecasts.csv in the results folder")
-    return p
+    add_save_forecasts(p)
 
-def parse_settings(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
-    s = parser.parse_args(argv)
-    if s.start and s.end and pd.Timestamp(s.start) > pd.Timestamp(s.end):
+def add_save_forecasts(p: argparse.ArgumentParser):
+    p.add_argument("--save-forecasts", action="store_true", help="save every forecast to forecasts/<REGION>_forecasts.csv in the results folder")
+
+def check_dates(parser: argparse.ArgumentParser, s: argparse.Namespace):
+    if getattr(s, "start", None) and getattr(s, "end", None) and pd.Timestamp(s.start) > pd.Timestamp(s.end):
         parser.error("--start must not be after --end")
-    return s
 
 def show(title: str, table: pd.DataFrame, decimals: int = 2):
     print(f"\n{title}\n{table.round(decimals).to_string()}")
@@ -323,3 +307,108 @@ def forecast_table(starts: pd.DatetimeIndex, actual: np.ndarray, forecasts: dict
             if alpha != 0.5:
                 table[f"{quantile_model} q{alpha:g}"] = quantiles[..., j].ravel()
     return table
+
+# --- Model settings (configs/<model>.json) ----------------------------------------------------
+def load_config(name: str, path: str | Path | None = None) -> dict[str, Any]:
+    """The hyperparameters of a model: configs/<name>.json, or the JSON file at path."""
+    file = Path(path) if path else CONFIG_DIR / f"{name}.json"
+    if not file.exists():
+        raise SystemExit(f"No settings file {shown_path(file)}.")
+    return json.loads(file.read_text())
+
+def config_from_dict(cls: Any, values: dict[str, Any], where: str = "") -> Any:
+    """An instance of the dataclass cls from a JSON object: every field must be given and no other key,
+    nested dataclasses are built from nested objects, and lists become tuples where the field is a tuple."""
+    where = where or cls.__name__
+    names = {f.name for f in fields(cls)}
+    unknown, missing = sorted(set(values) - names), sorted(names - set(values))
+    if unknown or missing:
+        raise SystemExit(f"Settings {where}: " + "; ".join(
+            ([f"unknown {', '.join(unknown)}"] if unknown else []) + ([f"missing {', '.join(missing)}"] if missing else [])))
+    hints = get_type_hints(cls)
+    out = {}
+    for name, value in values.items():
+        kind = hints[name]
+        if is_dataclass(kind):
+            value = config_from_dict(kind, value, f"{where}.{name}")
+        elif getattr(kind, "__origin__", None) is tuple:
+            value = tuple(value)
+        out[name] = value
+    return cls(**out)
+
+# --- Shared by the models that use generation per source and the weather (TFT, CarbonCast) --------
+def hours_since_epoch(times) -> np.ndarray:
+    """Hours since 1970-01-01 of tz-naive UTC times (a Timestamp, an index or an array)."""
+    return np.asarray(times, dtype="datetime64[h]").astype(np.int64)
+
+def load_generation(region: str, index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Generation (MW) of every source with any generation, on index. Like load_cfe, an hour with no
+    generation at all takes the previous hour's values."""
+    df = pd.read_csv(DATA_DIR / region / f"{region}_lifecycle_emissions.csv", index_col=0, parse_dates=["UTC time"])
+    gen = df.set_index("UTC time").drop(columns="carbon_intensity").clip(lower=0).astype(np.float64)
+    gen = gen.loc[:, gen.sum() > 0]
+    gen[gen.sum(axis=1) == 0] = np.nan
+    return gen.ffill().fillna(0).reindex(index).ffill().fillna(0)
+
+@dataclass
+class WeatherRuns:
+    """GFS 00 UTC runs of one region as a network takes them: one per day, no gaps, no missing values."""
+    first_day: int                  # day of the first run, in days since 1970-01-01
+    table: np.ndarray               # (run, lead 0..RUN_HOURS-1, variable), float64
+
+def fill_missing_runs(runs: np.ndarray) -> np.ndarray:
+    """runs (run, lead, variable) with NaN where load_weather found a run missing: each missing value
+    takes the previous run's forecast for the same time (lead + 24; past the last lead, 24 h earlier),
+    and anything still missing (e.g. a missing first run) the variable's mean."""
+    table = np.asarray(runs, dtype=np.float64).copy()
+    for k in range(1, len(table)):
+        prev = table[k - 1]
+        shifted = np.concatenate([prev[24:], prev[RUN_HOURS - 24:]])     # leads 0-143: +24 h; 144-167: same lead
+        table[k] = np.where(np.isnan(table[k]), shifted, table[k])
+    means = np.nanmean(table, axis=(0, 1))
+    return np.where(np.isnan(table), means, table)
+
+def load_weather_runs(region: str) -> WeatherRuns | None:
+    """load_weather for a neural network: missing runs filled (fill_missing_runs), temperatures in °C
+    and precipitation as log(1 + mm). None if the region has no weather data."""
+    if not weather_path(region).exists():
+        return None
+    w = load_weather(region)
+    if w.missing_runs:
+        print(f"{region}: GFS run missing from the download, replaced by the previous day's run: {', '.join(w.missing_runs)}")
+    table = fill_missing_runs(w.runs)
+    names = list(WEATHER_COLUMNS)
+    for v in ("temperature", "dew point"):
+        table[..., names.index(v)] -= 273.15                                # K -> °C
+    p = names.index("precipitation")
+    table[..., p] = np.log1p(np.clip(table[..., p], 0, None))               # heavily skewed
+    return WeatherRuns(int(hours_since_epoch(w.first_run)) // 24, table)
+
+def score_sources(actual: np.ndarray, forecast: np.ndarray, sources: list[str]) -> pd.DataFrame:
+    """MAE (MW) and MAE relative to the mean generation (%) of every source, by forecast day, from
+    (forecast, hour ahead, source) arrays."""
+    err = np.abs(forecast - actual).reshape(len(actual), HORIZON_DAYS, 24, len(sources))
+    mean = np.maximum(actual.mean(axis=(0, 1)), 1e-9)
+    rows = {}
+    for k, s in enumerate(sources):
+        mae = [err[:, d, :, k].mean() for d in range(HORIZON_DAYS)] + [err[..., k].mean()]
+        rows[(s, "MAE (MW)")] = mae
+        rows[(s, "MAE / mean generation (%)")] = list(np.array(mae) / mean[k] * 100)
+    return pd.DataFrame(rows, index=DAY_LABELS).T.rename_axis(["source", "metric"])
+
+def other_results(results_folders: Sequence[str], exclude: Sequence[str] = ()) -> tuple[pd.DataFrame, list[str]]:
+    """MAE over the 7-day window of the learned models in the last results of other models
+    (results/<folder>/scores_by_day.csv), if any, and a note on where each came from."""
+    found: list[pd.DataFrame] = []
+    sources: list[str] = []
+    for folder in results_folders:
+        path = RESULTS_DIR / folder / "scores_by_day.csv"
+        if path.exists():
+            mae = pd.read_csv(path, index_col=[0, 1, 2]).xs("MAE", level="metric")["all"].unstack("model")
+            seen = set(NAIVE) | set(exclude) | {c for f in found for c in f.columns}
+            mae = mae[[c for c in mae.columns if c not in seen]]        # e.g. XGBoost is in both baseline and weather results
+            if len(mae.columns):
+                found.append(mae)
+                sources.append(f"{', '.join(mae.columns)} from {shown_path(path)}")
+    return (pd.concat(found, axis=1) if found else pd.DataFrame()), sources
+

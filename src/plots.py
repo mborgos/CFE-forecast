@@ -1,21 +1,17 @@
-"""Figures shared by the 7-day %CFE forecast scripts: one style and one fixed colour per model, and the
-charts of one forecast, of the error by hour ahead and by hour of day, and of every region."""
 from pathlib import Path
-
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-
 import utils
 from utils import HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, QUANTILES, REGION_TZ, START_HOUR
 
-
 COLORS = {"last day": "#2a78d6", "7-day mean": "#eb6834", "XGBoost": "#1baf7a",
           "LightGBM": "#8a4fd0", "LightGBM quantile": "#d4417a",
-          "XGBoost + weather": "#6a4ce2"}     # one fixed colour per model, in every chart (the violet was checked for
+          "XGBoost + weather": "#6a4ce2",     # one fixed colour per model, in every chart (the violet was checked for
                                               # colour-blind separation against the three colours drawn with it)
-LINESTYLES: dict[str, str] = {}     # models drawn with a non-solid line (cfe_7day_chronos.py adds one); solid otherwise
+          "TFT": "#c98a00", "CarbonCast": "#0f8a8a", "CarbonCast tier 1": "#0f8a8a"}
+LINESTYLES: dict[str, str] = {"CarbonCast tier 1": "--"}    # models drawn with a non-solid line; solid otherwise
 INK, MUTED, AXIS, GRID, SURFACE = "#52514e", "#898781", "#c3c2b7", "#e1e0d9", "#fcfcfb"
 STYLE = {
     "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
@@ -39,9 +35,7 @@ def save_figure(fig, path: Path):
     plt.close(fig)
     print("saved", utils.shown_path(path))
 
-
 # --- One region -------------------------------------------------------------------------------
-
 def plot_example(region: str, starts: pd.DatetimeIndex, history: np.ndarray, actual: np.ndarray,
                  forecasts: dict[str, np.ndarray], band: np.ndarray | None = None, band_name: str = "LightGBM quantile"):
     """band: optional (n, HORIZON_HOURS, len(QUANTILES)) quantile forecasts of the model band_name, drawn as its interval."""
@@ -143,9 +137,7 @@ def plot_error_by_hour_of_day(region: str, mae: pd.DataFrame, n_forecasts: int):
     ax.legend(ncol=len(mae.index), loc="lower left", bbox_to_anchor=(-0.01, 1.0))
     return fig
 
-
 # --- All regions ------------------------------------------------------------------------------
-
 def plot_regions(summary: pd.DataFrame, models: list[str]):
     """summary: utils.summary_table."""
     order = summary.sort_values("7-day mean").index # hardest region at the top
@@ -184,4 +176,20 @@ def plot_regions_by_hour_of_day(by_hour: dict[str, pd.DataFrame], models: list[s
                title_fontproperties=dict(size=12, weight="bold"))
     fig.supxlabel("hour of day of the target, local time", fontsize=10, color=INK)
     fig.supylabel("MAE (pp)", fontsize=10, color=INK)
+    return fig
+
+# --- One model --------------------------------------------------------------------------------
+def plot_variable_importance(importance: pd.DataFrame, model: str = "TFT"):
+    """importance: the mean variable selection weight of each input, indexed by (inputs, variable)."""
+    groups = list(importance.index.unique("inputs"))
+    fig, axes = plt.subplots(1, len(groups), figsize=(12, 4.6))
+    for ax, g in zip(np.atleast_1d(axes), groups):
+        w = importance.loc[g, "weight"].sort_values()
+        ax.barh(w.index, w * 100, color=COLORS[model])
+        ax.set_title(g)
+        ax.grid(axis="x")
+        ax.grid(axis="y", visible=False)
+        ax.set_xlabel("mean selection weight (%)")
+    fig.suptitle(f"{model}: weight of each input, averaged over the test forecasts", x=0.01, ha="left", fontweight="bold")
+    fig.tight_layout()
     return fig
