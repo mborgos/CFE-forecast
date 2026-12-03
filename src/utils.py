@@ -281,11 +281,10 @@ def quantile_summary(all_q: pd.DataFrame) -> pd.DataFrame:
     return table
 
 def calibrate_quantiles(cal_actual: np.ndarray, cal_quantiles: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
-    """quantiles (forecast, hour ahead, quantile), each quantile other than the median shifted, separately for
-    each forecast day, so that on the calibration forecasts (cal_actual, cal_quantiles: the same model's
-    forecasts of an earlier period) the share of actuals below it is its level: q + the alpha-quantile of
-    actual - q over every calibration hour of that forecast day. The median, the point forecast, is kept,
-    and no other quantile crosses it."""
+    """quantiles (forecast, hour ahead, quantile) calibrated on the same model's forecasts of an earlier period
+    (cal_actual, cal_quantiles). For each forecast day, each quantile alpha except the median is shifted by the
+    alpha-quantile of actual - q over that day's calibration hours, so that a share alpha of them falls below
+    it. The median, the point forecast, is unchanged, and no quantile crosses it."""
     errors = (cal_actual[..., None] - cal_quantiles).reshape(len(cal_actual), HORIZON_DAYS, 24, len(QUANTILES))
     shift = np.array([[0.0 if alpha == 0.5 else np.quantile(errors[:, k, :, j], alpha) for j, alpha in enumerate(QUANTILES)]
                       for k in range(HORIZON_DAYS)])                         # (forecast day, quantile)
