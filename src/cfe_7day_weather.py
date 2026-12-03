@@ -45,13 +45,9 @@ N_LAG_FEATURES = 46
 def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
     """(forecast * hour ahead, 11) weather features, rows in the order of make_features."""
     n, hours_ahead = len(starts), np.arange(HORIZON_HOURS)
-    run = ((starts.normalize() - weather.first_run) // pd.Timedelta(days=1)).to_numpy()
-    lead = starts.hour.to_numpy()[:, None] + hours_ahead                        # (n, HORIZON_HOURS)
-    at_target = utils.take(weather.runs, run[:, None], lead)                    # (n, HORIZON_HOURS, variable)
-
-    first_day = weather.runs[:, :24].reshape(-1, len(WEATHER_COLUMNS))          # each day's own run, leads 0-23
-    start_hour = ((starts - weather.first_run) // pd.Timedelta(hours=1)).to_numpy()
-    past = utils.take(first_day, start_hour[:, None] + np.arange(-HISTORY_HOURS, 0))  # (n, HISTORY_HOURS, variable)
+    lead = utils.forecast_leads(starts)                                         # (n, HORIZON_HOURS)
+    at_target = utils.forecast_weather(weather, starts)                         # (n, HORIZON_HOURS, variable)
+    past = utils.past_weather(weather, starts, HISTORY_HOURS)                   # (n, HISTORY_HOURS, variable)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)                         # all 7 days missing -> NaN
         profile = np.nanmean(past.reshape(n, 7, 24, -1), axis=1)                # 7-day mean by hour of day
