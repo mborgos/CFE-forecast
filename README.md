@@ -53,7 +53,7 @@ Failed requests are retried, and finished days are cached, so after an interrupt
 ## Forecasting code
 
 The scripts, `data_collection.py` included, are in `src/`, run as `python src/<script>.py`. They find `config.env`, `data/` and `results/` in the repository folder wherever they are run from. Each forecasting script keeps its own models; what they share is in two modules:
-- `src/utils.py`: the settings every script uses (forecast horizon, test and validation months, quantiles, `SPECIAL_REGION`), loading the %CFE series and the GFS weather (with the repairs below), the forecast windows, the naive baselines, the scores, and the command-line and output helpers;
+- `src/utils.py`: the settings every script uses (forecast horizon, test and validation months, quantiles, `SPECIAL_REGION`), loading the %CFE series and the GFS weather (with the repairs below) and lining the weather up with each forecast, the forecast windows, the naive baselines, the scores and the calibration of quantile forecasts, saving and reading back forecasts, and the command-line and output helpers;
 - `src/plots.py`: the figure style, one fixed colour per model, and the charts the scripts share.
 
 ## 7-day baseline
@@ -120,4 +120,36 @@ python src/cfe_7day_weather.py --regions CISO DE     # --start, --end and --save
   - `<REGION>_error_by_hour_of_day.png`: error by the local hour of day of the target, all 7 forecast days together;
 - `all_regions_error_by_hour_of_day.png` (one panel per region: 7-day mean and both XGBoost models) and `mae_by_hour_of_day.csv` (every region and model). Time zones are those in `data_collection.py`, except MISO, which is shown in Central time;
 - for `SPECIAL_REGION`, `<REGION>_weather_importance.csv`: each weather feature's share of the total gain.
+
+## 7-day Chronos-2 (zero-shot)
+
+`src/cfe_7day_chronos.py` forecasts the same test windows with Chronos-2 (https://github.com/amazon-science/chronos-forecasting), a pretrained time-series model used zero-shot: it is not trained or tuned on this data. In one pass it gives the 10th, 50th and 90th percentiles of every hour ahead; the median is its point forecast and the 10th-90th range an 80% interval.
+
+- **Chronos-2** and **Chronos-2 small** (120M and 28M parameters): given the last 8192 hours (~341 days) of %CFE before the forecast start, and nothing else;
+- **Chronos-2 (7 days)**: the base model given only the 168 hours of history that the other models see, to show how much of its score comes from the longer history.
+
+Chronos-2 was released on 20 Oct 2025, so a test period after that date cannot have been in its training data.
+
+`src/cfe_7day_chronos_weather.py` gives Chronos-2 the five GFS variables of `cfe_7day_weather.py` as covariates: over the context, each day's own run at leads 0-23; for the 168 hours ahead, the 00 UTC run of the start day (the same run as XGBoost + weather). It scores Chronos-2 with and without the weather against XGBoost with and without it.
+
+**Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. The weather script therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`utils.calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
+
+### Run
+
+Neither script imports LightGBM or XGBoost: on macOS their OpenMP runtime clashes with torch's, and one of them crashes. They read the test forecasts that the other scripts save instead (`results/` holds them for the full data; save them again after changing the data, `--start` or `--end`):
+
+```bash
+python src/cfe_7day_baseline.py --save-forecasts
+python src/cfe_7day_chronos.py                       # --regions, --start, --end and --save-forecasts as in the baseline
+
+python src/cfe_7day_weather.py --save-forecasts
+python src/cfe_7day_chronos_weather.py
+```
+
+The model weights are downloaded from Hugging Face on the first run. The models run on the GPU when there is one (CUDA, or MPS on Apple silicon). The context length and batch size are at the top of `src/cfe_7day_chronos.py`.
+
+**Output:** tables in the terminal. In `results/cfe_7day_chronos/` and `results/cfe_7day_chronos_weather/`:
+- `scores_by_day.csv`, and `quantile_scores_by_day.csv` for every model with quantiles (pinball loss, coverage and width of the 80% interval);
+- `all_regions_mae.png` and, for `SPECIAL_REGION`, `<REGION>_example_forecast.png` and `<REGION>_error_by_hour.png`;
+- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`.
 
