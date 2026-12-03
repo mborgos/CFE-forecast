@@ -1,12 +1,11 @@
-"""7-day %CFE forecasts with Chronos-2 given the GFS weather forecasts as covariates.
+"""7-day %CFE forecasts with Chronos-2 given GFS weather forecasts as covariates.
 
-The Chronos-2 of cfe_7day_chronos.py (zero-shot: the same model, context and test windows), given the five
-GFS variables that cfe_7day_weather.py uses as covariates: their values over the context, and their
-forecast for the 168 hours ahead. It is scored against Chronos-2 without weather, run again here, the two
-naive baselines, and the test forecasts that `cfe_7day_weather.py --save-forecasts` saves: XGBoost and
-XGBoost + weather. The intervals of both Chronos-2 models are also given calibrated on the validation period.
+The zero-shot Chronos-2 of cfe_7day_chronos.py, also given the five GFS variables of cfe_7day_weather.py, over
+the context and for the 168 hours ahead. It is scored against Chronos-2 without weather, the naive baselines,
+and the saved test forecasts of XGBoost and XGBoost + weather (run `cfe_7day_weather.py --save-forecasts`
+first). Both Chronos-2 models' intervals are also reported calibrated on the validation period.
 
-Like cfe_7day_chronos.py, it does not import LightGBM or XGBoost, nor cfe_7day_weather.py, which does.
+Like cfe_7day_chronos.py, it imports neither LightGBM nor XGBoost.
 """
 import time
 
@@ -19,30 +18,26 @@ from cfe_7day_chronos import CHRONOS, SIZES, CONTEXT_HOURS, Run, chronos_forecas
 from utils import HORIZON_HOURS, INTERVAL, NAIVE, QUANTILES, SPECIAL_REGION, WEATHER_COLUMNS, Weather, show
 
 OUT_DIR = utils.RESULTS_DIR / "cfe_7day_chronos_weather"
-WEATHER_SCRIPT = "cfe_7day_weather"     # the script whose saved test forecasts are compared (run it with --save-forecasts first)
+WEATHER_SCRIPT = "cfe_7day_weather"     # script whose saved test forecasts are compared
 
 CHRONOS_WX = "Chronos-2 + weather"
-LAGS, XGB_WX = "XGBoost", "XGBoost + weather"               # the models of cfe_7day_weather.py, as it names them
-CALIBRATED = " (calibrated)"                                # added to a model's name for its calibrated intervals
+LAGS, XGB_WX = "XGBoost", "XGBoost + weather"               # model names used by cfe_7day_weather.py
+CALIBRATED = " (calibrated)"                                # suffix for a model's calibrated intervals
 VARIABLES = list(WEATHER_COLUMNS)                           # wind speed, temperature, dew point, solar radiation, precipitation
-# Each Chronos model compared with another, MAE in % (negative: the first is better). "best naive": the better naive model of each day.
+# Pairs compared on MAE, in % (negative: the first is better). "best naive": the better naive model of each day.
 COMPARISONS = [(CHRONOS_WX, CHRONOS), (XGB_WX, LAGS), (CHRONOS_WX, XGB_WX), (CHRONOS, LAGS), (CHRONOS_WX, "best naive")]
 
 
 # --- Weather as Chronos-2 covariates ------------------------------------------------------------
-# - The weather is that of cfe_7day_weather.py: the five GFS variables, averaged over the region's bounding
-#   box, with the same two repairs (utils.load_weather) and the same run for each forecast (the 00 UTC run of
-#   the start day, published about 4-5 hours later, so slightly optimistic for a forecast issued at 00 UTC).
-# - Chronos-2 is given, for each forecast:
-#     past covariates     each variable over the hours of the context, from each day's own run at leads
-#                         0-23 (the closest thing to observed weather in the files)
-#     future covariates   each variable for the 168 hours ahead, from the run of the start day
-#   Missing values are NaN, which Chronos-2 treats as missing. It is not told how %CFE depends on the
-#   weather: it infers that from the context, where it sees both.
+# The weather of cfe_7day_weather.py (same variables, repairs and GFS run per forecast), given as:
+#   past covariates     over the context hours, from each day's own run at leads 0-23 (near-observed weather)
+#   future covariates   over the 168 hours ahead, from the 00 UTC run of the start day
+# Missing weather is NaN, which Chronos-2 treats as missing. It is not told how %CFE depends on the weather:
+# it infers that from the context, where it sees both.
 
 def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.ndarray]) -> list[dict]:
-    """One Chronos-2 input per forecast: its %CFE context as target, the weather over the same hours as past
-    covariates and the forecast for the hours ahead as future covariates."""
+    """One Chronos-2 input per forecast: the %CFE context as target, the weather over the same hours as past
+    covariates, and the forecast for the 168 hours ahead as future covariates."""
     hours = max(len(target) for target in context)
     past = utils.past_weather(weather, starts, hours)              # (forecast, hour, variable)
     future = utils.forecast_weather(weather, starts)               # (forecast, hour ahead, variable)
@@ -52,25 +47,21 @@ def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.
             for i, target in enumerate(context)]
 
 def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int) -> dict[str, np.ndarray]:
-    """Chronos-2 without and with the weather, for forecasts starting at starts: {model: (forecast, hour ahead, quantile)}.
-    The batches hold fewer forecasts with the weather (each covariate counts as a series): as fast on an M4 as
-    larger batches, and with far less memory (8192 h x 6 series per forecast)."""
+    """Chronos-2 forecasts without and with the weather: {model: (forecast, hour ahead, quantile)}."""
+    # With the weather a forecast is 6 series, so a batch holds ~10 forecasts: as fast on an M4, far less memory
     context = contexts(cfe, starts, context_hours)
     return {CHRONOS: chronos_forecast(pipeline, context),
             CHRONOS_WX: chronos_forecast(pipeline, weather_inputs(weather, starts, context))}
 
 
 # --- Calibrated intervals -----------------------------------------------------------------------
-# - Why: the past covariates are near-observed weather (leads 0-23), the future ones forecasts up to 167 h
-#   ahead. Chronos-2 learns from the context how %CFE follows near-perfect weather, and trusts the forecasts
-#   for days 5-7 as much, so with the weather its intervals become too narrow as the lead grows.
-# - How: each Chronos model also forecasts every day of the validation period (the VAL_MONTHS before the
-#   test period, forecasts starting at START_HOUR, every target before the test period), and
-#   utils.calibrate_quantiles shifts its 0.1 and 0.9 quantiles, separately for each forecast day, so that 10%
-#   and 90% of the validation actuals are below them. The median, the point forecast, is not changed.
-# - It assumes the errors of the validation months carry over to the test months, another season. Part of
-#   the validation period is before Chronos-2's release: if those months were in its training data, its
-#   validation errors are too small, and so are the calibrated intervals.
+# - Why: the past covariates are near-observed weather, the future ones forecasts up to 7 days ahead.
+#   Chronos-2 trusts both equally, so with the weather its intervals get too narrow as the lead grows.
+# - How: both Chronos models also forecast the validation period (the VAL_MONTHS before the test period).
+#   utils.calibrate_quantiles then shifts the 0.1 and 0.9 quantiles of each forecast day until 10% and 90%
+#   of the validation actuals fall below them. The median, the point forecast, is unchanged.
+# - Caveats: validation and test months are different seasons. Part of the validation period predates
+#   Chronos-2's release; if it was in the training data, the calibrated intervals are too narrow.
 
 
 # --- Run ----------------------------------------------------------------------------------------
@@ -150,7 +141,7 @@ def main(argv=None):
               + "".join(f"no weather for {u:.1f}% of {period} hours, " for period, u in uncovered.items() if u)
               + ("XGBoost forecasts loaded, " if saved else "no saved XGBoost forecasts, ") + f"{time.time() - t0:.0f}s")
 
-    # XGBoost is compared only where every region has its forecasts
+    # Compare an XGBoost model only if every region has its saved forecasts
     xgb_models = [m for m in (LAGS, XGB_WX) if all(m in run.forecasts for run in runs.values())]
     without = [r for r, run in runs.items() if XGB_WX not in run.forecasts]
     if without:
