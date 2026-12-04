@@ -32,7 +32,9 @@ VAL_MONTHS = 6                      # the months before the test period: the lea
 QUANTILES = [0.1, 0.5, 0.9]         # quantile forecasts: the median is the point forecast, 0.1-0.9 the 80% interval
 
 HORIZON_HOURS = 24 * HORIZON_DAYS # hours to predict
-HISTORY_HOURS = 24 * 7 # hours of history each forecast is given
+
+HISTORY_DAYS = 7
+HISTORY_HOURS = 24 * HISTORY_DAYS # hours of history each forecast is given
 DAY_LABELS = [f"day {k}" for k in range(1, HORIZON_DAYS + 1)] + ["all"]
 INTERVAL = round((QUANTILES[-1] - QUANTILES[0]) * 100)    # % of actuals the lowest-to-highest quantile interval should hold
 
@@ -111,7 +113,7 @@ def split_dates(index: pd.DatetimeIndex) -> tuple[pd.Timestamp, pd.Timestamp, pd
 
 def make_windows(cfe: pd.Series, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
                  start_hour: int | None = START_HOUR) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
-    """One row per forecast: its start time, the 168 hours before it (history) and the 168 hours to
+    """One row per forecast: its start time, the HISTORY_HOURS hours before it (history) and the HORIZON_HOURS hours to
     predict (actual). Every forecast is built from history alone. Without start and end, the windows
     of the test period. Scoring uses forecasts starting at START_HOUR; start_hour=None returns a
     window for every hour, which XGBoost and LightGBM use for training."""
@@ -139,7 +141,7 @@ def last_day(history: np.ndarray) -> np.ndarray:
     return np.tile(history[:, -24:], HORIZON_DAYS)
 
 def mean_7d(history: np.ndarray) -> np.ndarray:
-    profile = history.reshape(len(history), 7, 24).mean(axis=1)
+    profile = history.reshape(len(history), HISTORY_DAYS, 24).mean(axis=1)
     return np.tile(profile, HORIZON_DAYS)
 
 NAIVE = {"last day": last_day, "7-day mean": mean_7d}
