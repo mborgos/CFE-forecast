@@ -42,10 +42,10 @@ MODELS = list(NAIVE) + [LAGS, WEATHER]
 #                                   closest thing to observed weather in the files.
 #     forecast lead (1)             hours from the run (00 UTC of the start day) to the target time
 
-FEATURE_NAMES = list(WEATHER_COLUMNS) + [f"{v} against last 7 days" for v in WEATHER_COLUMNS] + ["forecast lead"]
+WEATHER_FEATURE_NAMES = list(WEATHER_COLUMNS) + [f"{v} against last 7 days" for v in WEATHER_COLUMNS] + ["forecast lead"]
 N_LAG_FEATURES = 46
 
-def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
+def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> tuple[np.ndarray, list[str]]:
     """(forecast * hour ahead, 11) weather features, rows in the order of make_features."""
     n, hours_ahead = len(starts), np.arange(HORIZON_HOURS)
     lead = utils.forecast_leads(starts)                                         # (n, HORIZON_HOURS)
@@ -57,21 +57,25 @@ def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
     against_week = at_target - profile[:, hours_ahead % 24]
 
     features = np.concatenate([at_target, against_week, lead[..., None].astype(np.float32)], axis=2)
-    return features.reshape(n * HORIZON_HOURS, len(FEATURE_NAMES)).astype(np.float32)
+    return features.reshape(n * HORIZON_HOURS, len(WEATHER_FEATURE_NAMES)).astype(np.float32), WEATHER_FEATURE_NAMES
 
 def with_weather(weather: Weather) -> FeatureFn:
     """The feature builder for fit_xgb and xgb_forecast: the 46 lag features, then the weather."""
-    return lambda starts, history: np.hstack([make_features(starts, history), weather_features(weather, starts)])
+    def new_make_features (starts: pd.DatetimeIndex, history: np.ndarray):
+        classic_fts, classic_ft_names = make_features(starts, history)
+        weather_fts, weather_ft_names = weather_features(weather, starts)
+        return np.hstack([classic_fts, weather_fts]), classic_ft_names + weather_ft_names
+    return new_make_features
 
 def weather_importance(models) -> pd.DataFrame:
     """Share of the total gain (%) of each weather feature and of the lag features together, per model."""
     table = {}
     for block, model in models.items():
         gain = model.get_booster().get_score(importance_type="total_gain")
-        gain = np.array([gain.get(f"f{i}", 0.0) for i in range(N_LAG_FEATURES + len(FEATURE_NAMES))])
+        gain = np.array([gain.get(f"f{i}", 0.0) for i in range(N_LAG_FEATURES + len(WEATHER_FEATURE_NAMES))])
         share = gain / gain.sum() * 100
         table[block] = pd.Series(np.r_[share[:N_LAG_FEATURES].sum(), share[N_LAG_FEATURES:]],
-                                 index=[f"{N_LAG_FEATURES} lag and calendar features"] + FEATURE_NAMES)
+                                 index=[f"{N_LAG_FEATURES} lag and calendar features"] + WEATHER_FEATURE_NAMES)
     return pd.DataFrame(table)
 
 
@@ -133,14 +137,14 @@ def main(argv=None):
         _, test_start, test_end = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
         print ('making windows')
         starts, history, actual = utils.make_windows(cfe)
-        uncovered = np.isnan(weather_features(weather, starts)[:, 0]).mean() * 100
+        uncovered = np.isnan(weather_features(weather, starts)[0][:, 0]).mean() * 100
 
         forecasts = {name: f(history) for name, f in NAIVE.items()}
         print ('fitting normal models')
-        lag_models = fit_xgb(cfe)
+        lag_models, _ = fit_xgb(cfe)
         forecasts[LAGS] = xgb_forecast(lag_models, starts, history)
         print ('fitting weather models')
-        weather_models = fit_xgb(cfe, features)
+        weather_models, _ = fit_xgb(cfe, features)
         forecasts[WEATHER] = xgb_forecast(weather_models, starts, history, features)
 
         print ('scoring')
