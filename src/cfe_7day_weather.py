@@ -93,13 +93,16 @@ def parse_settings(argv=None):
 def report(scores: dict[str, pd.DataFrame], mean_cfe: dict[str, float], by_hour: dict[str, pd.DataFrame]):
     all_scores = pd.concat(scores, names=["region"])
     all_mae = all_scores.xs("MAE", level="metric")
+    assert type(all_mae) is pd.DataFrame
     best_naive = utils.best_naive(all_mae)
     lags, weather = all_mae.xs(LAGS, level="model"), all_mae.xs(WEATHER, level="model")
+    assert type(lags) is pd.DataFrame
+    assert type(weather) is pd.DataFrame
     change = (weather / lags - 1) * 100
 
     if SPECIAL_REGION in scores:
         by_metric = pd.MultiIndex.from_product([["MAE", "RMSE", "bias"], MODELS], names=["metric", "model"])
-        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric))
+        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", cast(pd.DataFrame, all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric)))
         show(f"{SPECIAL_REGION}: weather against lags only",
              pd.DataFrame({"best naive, MAE (pp)": best_naive.loc[SPECIAL_REGION], f"{LAGS}, MAE (pp)": lags.loc[SPECIAL_REGION],
                            f"{WEATHER}, MAE (pp)": weather.loc[SPECIAL_REGION], "weather against lags (%)": change.loc[SPECIAL_REGION]}).T)

@@ -181,21 +181,22 @@ def report(scores: dict[str, pd.DataFrame], q_scores: dict[str, pd.DataFrame], m
     models = list(NAIVE) + learned
     all_scores = pd.concat(scores, names=["region"])
     all_mae = all_scores.xs("MAE", level="metric")
+    assert type(all_mae) is pd.DataFrame
     best_naive = utils.best_naive(all_mae)
     all_q = pd.concat(q_scores, names=["region", "metric"]) if q_scores else None
 
     # Special region
     if SPECIAL_REGION in scores:
         by_metric = pd.MultiIndex.from_product([["MAE", "RMSE", "bias"], models], names=["metric", "model"])
-        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric))
+        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", cast(pd.DataFrame, all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric)))
         against = {"best naive, MAE (pp)": best_naive.loc[SPECIAL_REGION]}
         for name in learned:
-            mae = all_mae.loc[(SPECIAL_REGION, name)]
+            mae = cast(pd.DataFrame, all_mae.loc[(SPECIAL_REGION, name)])
             against[f"{name}, MAE (pp)"] = mae
             against[f"{name} against best naive (%)"] = (mae / best_naive.loc[SPECIAL_REGION] - 1) * 100
         show(f"{SPECIAL_REGION}: learned models against the best naive baseline", pd.DataFrame(against).T)
         if all_q is not None:
-            show(f"{SPECIAL_REGION}: LightGBM quantile, pinball loss (pp) and interval", all_q.loc[SPECIAL_REGION])
+            show(f"{SPECIAL_REGION}: LightGBM quantile, pinball loss (pp) and interval", cast(pd.DataFrame, all_q.loc[SPECIAL_REGION]))
 
     # All regions
     summary = utils.summary_table(all_mae, models, learned, mean_cfe)
