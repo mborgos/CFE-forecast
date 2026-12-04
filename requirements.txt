@@ -17,3 +17,7 @@ matplotlib==3.11.2
 # cfe_7day_chronos.py
 chronos-forecasting==2.3.2
 torch==2.15.0
+# notebooks/data_analysis.ipynb
+plotly==7.2.0
+nbformat==5.11.1
+ipykernel==7.4.0
