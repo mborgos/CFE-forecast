@@ -5,6 +5,9 @@ import numpy as np
 import pandas as pd
 import lightgbm as lgb
 import xgboost as xgb
+from dataclasses import dataclass
+
+from typing import Any, cast
 
 import plots
 import utils
@@ -13,9 +16,9 @@ from utils import DAY_LABELS, HORIZON_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, SPE
 # The settings shared by every script (forecast horizon, test and validation months, quantiles,
 # SPECIAL_REGION) are at the top of utils.py.
 
-XGB_PARAMS = dict(learning_rate=0.05, max_depth=6, min_child_weight=20, subsample=0.8, colsample_bytree=0.8,
+XGB_PARAMS: dict[str, Any] = dict(learning_rate=0.05, max_depth=6, min_child_weight=20, subsample=0.8, colsample_bytree=0.8,
                   tree_method="hist", random_state=0, n_jobs=-1)
-LGB_PARAMS = dict(learning_rate=0.05, num_leaves=63, max_depth=6, min_child_samples=20, subsample=0.8, subsample_freq=1,
+LGB_PARAMS: dict[str, Any] = dict(learning_rate=0.05, num_leaves=63, max_depth=6, min_child_samples=20, subsample=0.8, subsample_freq=1,
                   colsample_bytree=0.8, random_state=0, n_jobs=-1, verbose=-1)      # matched to XGB_PARAMS
 MAX_TREES, PATIENCE = 3000, 50      # early stopping
 
@@ -70,9 +73,18 @@ def block_rows(block: str, n_forecasts: int) -> np.ndarray:
 
 FeatureFn = Callable[[pd.DatetimeIndex, np.ndarray], np.ndarray]     # (starts, history) -> one row per (forecast, hour ahead)
 
+@dataclass
+class Features:
+    values: np.ndarray
+    feature_names: list[str]
+
+def merge_features(feature_list: list[Features]) -> Features:
+    return Features(values = np.vstack([ft.values for ft in feature_list]),
+                    feature_names=sum([ft.feature_names for ft in feature_list], []))
+
 def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> dict[str, xgb.XGBRegressor]:
     """features: the feature builder; cfe_7day_weather.py passes one that adds weather columns."""
-    val_start, test_start, _ = utils.split_dates(cfe)
+    val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
     X, y = features(starts, history), (actual - utils.mean_7d(history)).ravel()
     train = np.repeat(starts + pd.Timedelta(hours=HORIZON_HOURS) <= val_start, HORIZON_HOURS)
@@ -105,19 +117,20 @@ def xgb_forecast(models: dict[str, xgb.XGBRegressor], starts: pd.DatetimeIndex, 
 
 def fit_lgb(cfe: pd.Series, alpha: float | None = None) -> lgb.LGBMRegressor:
     """One model for all hours ahead. alpha=None: squared error; otherwise the alpha quantile."""
-    val_start, test_start, _ = utils.split_dates(cfe)
+    val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
     X, y = make_features(starts, history), actual.ravel()
     train = np.repeat(starts + pd.Timedelta(hours=HORIZON_HOURS) <= val_start, HORIZON_HOURS)
     val = np.repeat(starts >= val_start, HORIZON_HOURS)
-    loss = dict(objective="regression") if alpha is None else dict(objective="quantile", alpha=alpha)
+    loss: dict[str, Any] = dict(objective="regression") if alpha is None else dict(objective="quantile", alpha=alpha)
     metric = "l1" if alpha is None else "quantile"
     stopper = lgb.LGBMRegressor(n_estimators=MAX_TREES, **loss, **LGB_PARAMS)
     stopper.fit(X[train], y[train], eval_X=(X[val],), eval_y=(y[val],), eval_metric=metric, callbacks=[lgb.early_stopping(PATIENCE, verbose=False)])
     return lgb.LGBMRegressor(n_estimators=max(stopper.best_iteration_, 1), **loss, **LGB_PARAMS).fit(X, y)
 
 def lgb_forecast(model: lgb.LGBMRegressor, starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
-    return np.clip(model.predict(make_features(starts, history)).reshape(len(starts), HORIZON_HOURS), 0, 100)
+    prediction = cast(np.ndarray, model.predict(make_features(starts, history)))
+    return np.clip(prediction.reshape(len(starts), HORIZON_HOURS), 0, 100)
 
 def fit_lgb_quantiles(cfe: pd.Series) -> dict[float, lgb.LGBMRegressor]:
     return {q: fit_lgb(cfe, alpha=q) for q in QUANTILES}
@@ -142,14 +155,17 @@ def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray,
     forecasts = {name: f(history) for name, f in NAIVE.items()}
     quantiles, trees = None, []
     if "XGBoost" in learned:
+        print ('running XGBoost model')
         models = fit_xgb(cfe)
         forecasts["XGBoost"] = xgb_forecast(models, starts, history)
         trees.append(f"XGBoost {[m.n_estimators for m in models.values()]}")
     if "LightGBM" in learned:
+        print ('running LightGBM model')
         model = fit_lgb(cfe)
         forecasts["LightGBM"] = lgb_forecast(model, starts, history)
         trees.append(f"LightGBM {model.n_estimators}")
     if "LightGBM quantile" in learned:
+        print ('running LightGBM quantile model')
         models = fit_lgb_quantiles(cfe)
         quantiles = lgb_quantile_forecast(models, starts, history)
         forecasts["LightGBM quantile"] = quantiles[..., QUANTILES.index(0.5)]
@@ -194,6 +210,7 @@ def report(scores: dict[str, pd.DataFrame], q_scores: dict[str, pd.DataFrame], m
 
 def main(argv=None):
     settings = parse_settings(argv)
+    print (f'{settings=}')
     regions = utils.find_regions(settings.regions)
     plots.setup()
     if settings.save_forecasts:
@@ -201,10 +218,14 @@ def main(argv=None):
 
     scores, q_scores, mean_cfe = {}, {}, {}
     for region in regions:
+        print (f'doing region {region}')
         t0 = time.time()
         cfe = utils.load_region(region, settings.start, settings.end)
-        _, test_start, test_end = utils.split_dates(cfe)
+        print ('splitting dates')
+        _, test_start, test_end = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
+        print ('making windows')
         starts, history, actual = utils.make_windows(cfe)
+        print (f'running models {settings.models}')
         forecasts, quantiles, trees = run_models(cfe, starts, history, settings.models)
         scores[region] = pd.concat({name: utils.score(actual, forecast) for name, forecast in forecasts.items()}, names=["model", "metric"])
         if quantiles is not None:
