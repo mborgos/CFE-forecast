@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import plots
 import utils
-from utils import DAY_LABELS, HORIZON_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, SPECIAL_REGION, show
+from utils import DAY_LABELS, HORIZON_DAYS, HISTORY_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, SPECIAL_REGION, show
 
 # The settings shared by every script (forecast horizon, test and validation months, quantiles,
 # SPECIAL_REGION) are at the top of utils.py.
@@ -49,7 +49,7 @@ CLI_NAMES = {m.lower().replace(" ", "-"): m for m in LEARNED}   # --models names
 
 BLOCKS = {"day 1": (1, 24), f"days 2-{HORIZON_DAYS}": (25, HORIZON_HOURS)}      # hours ahead covered by each model
 
-def make_features(starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
+def make_features(starts: pd.DatetimeIndex, history: np.ndarray) -> tuple[np.ndarray, list[str]]:
     # One row per (forecast, hour ahead), forecasts in order, hours 1..HORIZON_HOURS within each forecast.
     n = len(starts)
     days = history.reshape(n, 7, 24)                                # [forecast, day (oldest first), hour]
@@ -57,36 +57,38 @@ def make_features(starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
     per_forecast = np.hstack([
         history[:, -24:] - profile,                                 # last day against the weekly profile
         days.mean(axis=2),                                          # mean of each of the last 7 days
-        history[:, -24:].std(axis=1, keepdims=True), history.std(axis=1, keepdims=True)])
+        history[:, -24:].std(axis=1, keepdims=True),
+        history.std(axis=1, keepdims=True)])
+    per_forecast_feature_names = [f'hour_lag_{i}_normalised' for i in range(24,0,-1)] +\
+                                 [f'day_mean_lag_{i}_normalised' for i in range(HISTORY_DAYS,0,-1)] +\
+                                 ['last_day_std', 'whole_history_std']
     same_hour = days[:, ::-1][:, :, np.arange(HORIZON_HOURS) % 24].transpose(0, 2, 1)     # (n, HORIZON_HOURS, 7): 1, 2, ... 7 days before day 1
     target = pd.DatetimeIndex((starts.values[:, None] + np.arange(HORIZON_HOURS).astype("timedelta64[h]")).ravel())
     angle = 2 * np.pi * target.day_of_year / 365.25
     per_hour = np.column_stack([
-        np.tile(np.arange(1, HORIZON_HOURS + 1), n), same_hour.reshape(n * HORIZON_HOURS, 7), utils.mean_7d(history).ravel(),
-        target.hour, target.day_of_week, np.sin(angle), np.cos(angle)])
-    return np.hstack([np.repeat(per_forecast, HORIZON_HOURS, axis=0), per_hour]).astype(np.float32)
+        np.tile(np.arange(1, HORIZON_HOURS + 1), n),
+        same_hour.reshape(n * HORIZON_HOURS, 7),
+        utils.mean_7d(history).ravel(),
+        target.hour, target.day_of_week,
+        np.sin(angle),
+        np.cos(angle)])
+    per_hour_feature_names = ['how_far_in_future'] + [f'hour_24h_lag_{i}' for i in range(HISTORY_DAYS)] +\
+                            ['last_week_mean', 'hour of day', 'day_of_week', 'sin(time)', 'cos(time)']
+    return np.hstack([np.repeat(per_forecast, HORIZON_HOURS, axis=0), per_hour]).astype(np.float32), per_forecast_feature_names + per_hour_feature_names
 
 def block_rows(block: str, n_forecasts: int) -> np.ndarray:
     lo, hi = BLOCKS[block]
     hours_ahead = np.arange(1, HORIZON_HOURS + 1)
     return np.tile((hours_ahead >= lo) & (hours_ahead <= hi), n_forecasts)
 
-FeatureFn = Callable[[pd.DatetimeIndex, np.ndarray], np.ndarray]     # (starts, history) -> one row per (forecast, hour ahead)
+FeatureFn = Callable[[pd.DatetimeIndex, np.ndarray], tuple[np.ndarray, list[str]]]     # (starts, history) -> one row per (forecast, hour ahead)
 
-@dataclass
-class Features:
-    values: np.ndarray
-    feature_names: list[str]
 
-def merge_features(feature_list: list[Features]) -> Features:
-    return Features(values = np.vstack([ft.values for ft in feature_list]),
-                    feature_names=sum([ft.feature_names for ft in feature_list], []))
-
-def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> dict[str, xgb.XGBRegressor]:
+def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> tuple[dict[str, xgb.XGBRegressor], list[str]]:
     """features: the feature builder; cfe_7day_weather.py passes one that adds weather columns."""
     val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
-    X, y = features(starts, history), (actual - utils.mean_7d(history)).ravel()
+    (X, feature_names), y = features(starts, history), (actual - utils.mean_7d(history)).ravel()
     train = np.repeat(starts + pd.Timedelta(hours=HORIZON_HOURS) <= val_start, HORIZON_HOURS)
     val = np.repeat(starts >= val_start, HORIZON_HOURS)
     models = {}
@@ -95,11 +97,11 @@ def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> dict[str, xg
         stopper = xgb.XGBRegressor(n_estimators=MAX_TREES, early_stopping_rounds=PATIENCE, eval_metric="mae", **XGB_PARAMS)
         stopper.fit(X[rows & train], y[rows & train], eval_set=[(X[rows & val], y[rows & val])], verbose=False)
         models[block] = xgb.XGBRegressor(n_estimators=stopper.best_iteration + 1, **XGB_PARAMS).fit(X[rows], y[rows])
-    return models
+    return models, feature_names
 
 def xgb_forecast(models: dict[str, xgb.XGBRegressor], starts: pd.DatetimeIndex, history: np.ndarray,
                  features: FeatureFn = make_features) -> np.ndarray:
-    X = features(starts, history)
+    X, _ = features(starts, history)
     correction = np.empty(len(X))
     for block, model in models.items():
         rows = block_rows(block, len(starts))
@@ -115,25 +117,28 @@ def xgb_forecast(models: dict[str, xgb.XGBRegressor], starts: pd.DatetimeIndex, 
 # - LightGBM quantile: one model per quantile in QUANTILES, trained with the pinball loss and
 #   early-stopped on it. Its point forecast is the median.
 
-def fit_lgb(cfe: pd.Series, alpha: float | None = None) -> lgb.LGBMRegressor:
+def fit_lgb(cfe: pd.Series, alpha: float | None = None) -> tuple[lgb.LGBMRegressor, list[str]]:
     """One model for all hours ahead. alpha=None: squared error; otherwise the alpha quantile."""
     val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
-    X, y = make_features(starts, history), actual.ravel()
+    (X, feature_names), y = make_features(starts, history), actual.ravel()
     train = np.repeat(starts + pd.Timedelta(hours=HORIZON_HOURS) <= val_start, HORIZON_HOURS)
     val = np.repeat(starts >= val_start, HORIZON_HOURS)
     loss: dict[str, Any] = dict(objective="regression") if alpha is None else dict(objective="quantile", alpha=alpha)
     metric = "l1" if alpha is None else "quantile"
     stopper = lgb.LGBMRegressor(n_estimators=MAX_TREES, **loss, **LGB_PARAMS)
     stopper.fit(X[train], y[train], eval_X=(X[val],), eval_y=(y[val],), eval_metric=metric, callbacks=[lgb.early_stopping(PATIENCE, verbose=False)])
-    return lgb.LGBMRegressor(n_estimators=max(stopper.best_iteration_, 1), **loss, **LGB_PARAMS).fit(X, y)
+    return lgb.LGBMRegressor(n_estimators=max(stopper.best_iteration_, 1), **loss, **LGB_PARAMS).fit(X, y), feature_names
 
 def lgb_forecast(model: lgb.LGBMRegressor, starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
-    prediction = cast(np.ndarray, model.predict(make_features(starts, history)))
+    prediction = cast(np.ndarray, model.predict(make_features(starts, history)[0]))
     return np.clip(prediction.reshape(len(starts), HORIZON_HOURS), 0, 100)
 
-def fit_lgb_quantiles(cfe: pd.Series) -> dict[float, lgb.LGBMRegressor]:
-    return {q: fit_lgb(cfe, alpha=q) for q in QUANTILES}
+def fit_lgb_quantiles(cfe: pd.Series) -> tuple[dict[float, lgb.LGBMRegressor], list[str]]:
+    models_with_feature_names = {q: fit_lgb(cfe, alpha=q) for q in QUANTILES}
+    models = {q: models_with_feature_names[q][0] for q in models_with_feature_names}
+    feature_names = next(iter(models_with_feature_names.values()))[1]
+    return models, feature_names
 
 def lgb_quantile_forecast(models_by_q: dict[float, lgb.LGBMRegressor], starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
     """(forecast, hour ahead, quantile) array. Sorting each row keeps the quantiles from crossing."""
@@ -156,17 +161,17 @@ def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray,
     quantiles, trees = None, []
     if "XGBoost" in learned:
         print ('running XGBoost model')
-        models = fit_xgb(cfe)
+        models, _ = fit_xgb(cfe)
         forecasts["XGBoost"] = xgb_forecast(models, starts, history)
         trees.append(f"XGBoost {[m.n_estimators for m in models.values()]}")
     if "LightGBM" in learned:
         print ('running LightGBM model')
-        model = fit_lgb(cfe)
+        model, _ = fit_lgb(cfe)
         forecasts["LightGBM"] = lgb_forecast(model, starts, history)
         trees.append(f"LightGBM {model.n_estimators}")
     if "LightGBM quantile" in learned:
         print ('running LightGBM quantile model')
-        models = fit_lgb_quantiles(cfe)
+        models, _ = fit_lgb_quantiles(cfe)
         quantiles = lgb_quantile_forecast(models, starts, history)
         forecasts["LightGBM quantile"] = quantiles[..., QUANTILES.index(0.5)]
         trees.append(f"LightGBM quantile {[m.n_estimators for m in models.values()]}")
