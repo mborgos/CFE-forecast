@@ -11,6 +11,9 @@ import warnings
 import numpy as np
 import pandas as pd
 
+
+from typing import cast
+
 import plots
 import utils
 from cfe_7day_baseline import FeatureFn, fit_xgb, make_features, xgb_forecast
@@ -107,6 +110,8 @@ def report(scores: dict[str, pd.DataFrame], mean_cfe: dict[str, float], by_hour:
     utils.save_table(all_scores.round(4), OUT_DIR / "scores_by_day.csv")
     utils.save_table(pd.concat(by_hour, names=["region"]).round(4), OUT_DIR / "mae_by_hour_of_day.csv")
 
+
+
 def main(argv=None):
     settings = parse_settings(argv)
     regions = utils.find_regions(settings.regions, weather=True)
@@ -116,22 +121,29 @@ def main(argv=None):
 
     scores, mean_cfe, by_hour = {}, {}, {}
     for region in regions:
+        print (f'doing region {region}')
         t0 = time.time()
+        print ('loading data')
         cfe = utils.load_region(region, settings.start, settings.end)
         weather = utils.load_weather(region)
         if weather.missing_runs:
             print(f"{region}: GFS run missing from the download, treated as missing: {', '.join(weather.missing_runs)}")
         features = with_weather(weather)
-        _, test_start, test_end = utils.split_dates(cfe)
+        print ('splitting dates')
+        _, test_start, test_end = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
+        print ('making windows')
         starts, history, actual = utils.make_windows(cfe)
         uncovered = np.isnan(weather_features(weather, starts)[:, 0]).mean() * 100
 
         forecasts = {name: f(history) for name, f in NAIVE.items()}
+        print ('fitting normal models')
         lag_models = fit_xgb(cfe)
         forecasts[LAGS] = xgb_forecast(lag_models, starts, history)
+        print ('fitting weather models')
         weather_models = fit_xgb(cfe, features)
         forecasts[WEATHER] = xgb_forecast(weather_models, starts, history, features)
 
+        print ('scoring')
         scores[region] = pd.concat({name: utils.score(actual, f) for name, f in forecasts.items()}, names=["model", "metric"])
         mean_cfe[region] = actual.mean()
         by_hour[region] = utils.error_by_hour_of_day(region, starts, actual, forecasts)

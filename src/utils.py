@@ -7,6 +7,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 import argparse
+from functools import cache
+from typing import cast
+
+import huggingface_hub
 
 import numpy as np
 import pandas as pd
@@ -33,7 +37,10 @@ DAY_LABELS = [f"day {k}" for k in range(1, HORIZON_DAYS + 1)] + ["all"]
 INTERVAL = round((QUANTILES[-1] - QUANTILES[0]) * 100)    # % of actuals the lowest-to-highest quantile interval should hold
 
 ROOT = Path(__file__).resolve().parents[1]     # the repository
-DATA_DIR = ROOT / "data"            # where data_collection.py writes
+#DATA_DIR = ROOT / "data"            # where data_collection.py writes
+@cache
+def GET_DATA_DIR():
+    return Path(huggingface_hub.snapshot_download('borgos/cfe-forecast', repo_type="dataset"))
 RESULTS_DIR = ROOT / "results"      # each script writes to its own folder here
 
 
@@ -43,7 +50,7 @@ def load_cfe(region: str, cfe_sources: list[str] = CFE_SOURCES, start: str | Non
     """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes:
     every hour present, no gaps and no negative generation. An hour with no generation at all takes the
     previous hour's value. start and end (dates such as "2024-01-01", end included) keep only that period."""
-    df = pd.read_csv(DATA_DIR / region / f"{region}_lifecycle_emissions.csv", index_col=0, parse_dates=["UTC time"])
+    df = pd.read_csv(GET_DATA_DIR() / region / f"{region}_lifecycle_emissions.csv", index_col=0, parse_dates=["UTC time"])
     gen = df.set_index("UTC time").drop(columns="carbon_intensity")
     total = gen.sum(axis=1).replace(0, np.nan)
     cfe = gen[[c for c in gen.columns if c in cfe_sources]].sum(axis=1) / total * 100
@@ -54,7 +61,7 @@ def load_region(region: str, start: str | None = None, end: str | None = None) -
     cfe = load_cfe(region, start=start, end=end)
     if cfe.empty:
         raise SystemExit(f"{region}: no data between {start or 'the start'} and {end or 'the end'}.")
-    val_start, _, _ = split_dates(cfe)
+    val_start, _, _ = split_dates(cast(pd.DatetimeIndex, cfe.index))
     if cfe.index[0] + pd.Timedelta(hours=HISTORY_HOURS + HORIZON_HOURS) > val_start: # no room for a single training window
         raise SystemExit(
             f"{region}: the data covers {cfe.index[0]:%Y-%m-%d} to {cfe.index[-1]:%Y-%m-%d}, which is too short. "
@@ -67,14 +74,14 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
     """The regions with electricity data in DATA_DIR, or target_regions after checking they have it.
     weather=True also requires the GFS weather: a region without it stops the run if it was asked for,
     and is skipped otherwise."""
-    regions = sorted(region_folder.name for region_folder in DATA_DIR.glob("*") if (region_folder / f"{region_folder.name}_lifecycle_emissions.csv").exists())
+    regions = sorted(region_folder.name for region_folder in GET_DATA_DIR().iterdir() if (region_folder / f"{region_folder.name}_lifecycle_emissions.csv").exists())
     if target_regions:
         missing = sorted(set(target_regions) - set(regions))
         if missing:
-            raise SystemExit(f"No data for {', '.join(missing)} in {DATA_DIR}. Regions with data: {', '.join(regions) or 'none'}.")
+            raise SystemExit(f"No data for {', '.join(missing)} in {GET_DATA_DIR()}. Regions with data: {', '.join(regions) or 'none'}.")
         regions = sorted(target_regions)
     if not regions:
-        raise SystemExit(f"No <REGION>/<REGION>_lifecycle_emissions.csv in {DATA_DIR}. "
+        raise SystemExit(f"No <REGION>/<REGION>_lifecycle_emissions.csv in {GET_DATA_DIR()}. "
                          "Download the data with `python src/data_collection.py electricity` first.")
     if weather:
         no_weather = [r for r in regions if not weather_path(r).exists()]
@@ -90,11 +97,11 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
 
 # --- Train, validation and test periods -------------------------------------------------------
 
-def split_dates(cfe: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+def split_dates(index: pd.DatetimeIndex) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
     """(val_start, test_start, test_end) of a series. The test period is its last TEST_MONTHS months,
     validation the VAL_MONTHS months before that, and training everything earlier. Test forecasts
     start from test_start, and every target hour is before test_end."""
-    test_end = (cfe.index[-1] + pd.Timedelta(hours=1)).floor("D")
+    test_end = (index[-1] + pd.Timedelta(hours=1)).floor("D")
     test_start = test_end - pd.DateOffset(months=TEST_MONTHS)
     val_start = test_start - pd.DateOffset(months=VAL_MONTHS)
     return val_start, test_start, test_end
@@ -108,9 +115,10 @@ def make_windows(cfe: pd.Series, start: pd.Timestamp | None = None, end: pd.Time
     predict (actual). Every forecast is built from history alone. Without start and end, the windows
     of the test period. Scoring uses forecasts starting at START_HOUR; start_hour=None returns a
     window for every hour, which XGBoost and LightGBM use for training."""
-    _, test_start, test_end = split_dates(cfe)
+    _, test_start, test_end = split_dates(cast(pd.DatetimeIndex, cfe.index))
     start = test_start if start is None else start
     end = test_end if end is None else end
+    assert type(cfe.index) is pd.DatetimeIndex
     y, idx = cfe.to_numpy(), cfe.index
     allowed_forecast_start = (idx >= start) & (idx + pd.Timedelta(hours=HORIZON_HOURS) <= end)
     if start_hour is not None:
@@ -163,7 +171,7 @@ class Weather(NamedTuple):
     missing_runs: list[str]     # days whose run was a copy of the previous one
 
 def weather_path(region: str) -> Path:
-    return DATA_DIR / region / "weather_data" / f"{region}_aggregated_weather_data.csv"
+    return GET_DATA_DIR() / region / "weather_data" / f"{region}_aggregated_weather_data.csv"
 
 def three_hour_values(block: np.ndarray, kind: str) -> np.ndarray:
     """block: (run, lead) of a variable given over the buckets 0-3, 0-6, 6-9, 6-12, ... h, where rows
