@@ -20,12 +20,15 @@ IntArray = NDArray[np.int64]
 # - In, as in CarbonCast: the past 168 h of generation (the share of each source and %CFE), the GFS
 #   weather forecast of the next 168 h (utils.load_weather_runs), the calendar of every hour, and the
 #   region: one model is trained for all regions together.
-# - Out: for each of the next 168 hours, the QUANTILES of %CFE, predicted directly (as %CFE / 100);
-#   clipped to 0-100 and sorted so they do not cross. The median is the forecast.
+# - Out: for each of the next 168 hours, the QUANTILES of %CFE. The network predicts the change from
+#   the 7-day mean (utils.mean_7d, the mean of the same hour of day over the past 7 days), as XGBoost
+#   does, so that it follows the recent level instead of the levels of past years; the 7-day mean is
+#   also one of its future inputs. The forecast is the 7-day mean plus that change, clipped to 0-100
+#   and sorted so the quantiles do not cross. The median is the forecast.
 # - Training: pinball loss, early stopping on the validation period, then (refit) training + validation
 #   again for the best number of epochs.
 # - Weather timing: a forecast starting at 00 UTC uses that day's 00 UTC run (weather_delay_hours = 0,
-#   as CarbonCast and cfe_7day_weather.py). Hours past a run's last lead repeat its values 24 h earlier.
+#   as CarbonCast and XGBoost + weather). Hours past a run's last lead repeat its values 24 h earlier.
 # Hyperparameters in configs/tft.json; the settings every model shares at the top of utils.py.
 HORIZON_HOURS: int = utils.HORIZON_HOURS        # 168 hours to predict
 HISTORY_HOURS: int = utils.HISTORY_HOURS        # 168 hours of past generation
@@ -63,7 +66,7 @@ GENERATION_SOURCES: list[str] = ["coal", "nat_gas", "oil", "nuclear", "hydro", "
 WEATHER_NAMES: list[str] = list(utils.WEATHER_COLUMNS)     # wind speed, temperature, dew point, solar radiation, precipitation
 CALENDAR_NAMES: list[str] = ["hour sin", "hour cos", "weekday sin", "weekday cos", "day of year sin", "day of year cos"]
 PAST_NAMES: list[str] = ["%CFE"] + [f"{s} share" for s in GENERATION_SOURCES] + CALENDAR_NAMES
-FUTURE_NAMES: list[str] = [f"{n} forecast" for n in WEATHER_NAMES] + CALENDAR_NAMES + ["hours ahead"]
+FUTURE_NAMES: list[str] = [f"{n} forecast" for n in WEATHER_NAMES] + CALENDAR_NAMES + ["hours ahead", "7-day mean"]
 
 # --- Data -------------------------------------------------------------------------------------
 def load_generation(region: str, index: pd.DatetimeIndex) -> pd.DataFrame:
@@ -102,7 +105,8 @@ class Batch(TypedDict):
     region: IntArray        # (B,)
     past: FloatArray        # (B, HISTORY_HOURS, len(PAST_NAMES))
     future: FloatArray      # (B, HORIZON_HOURS, len(FUTURE_NAMES))
-    target: FloatArray      # (B, HORIZON_HOURS): %CFE / 100
+    base: FloatArray        # (B, HORIZON_HOURS): the 7-day mean (utils.mean_7d) / 100
+    target: FloatArray      # (B, HORIZON_HOURS): (%CFE - 7-day mean) / 100
 
 class Panel:
     def __init__(self, regions: list[str], series: dict[str, pd.Series], generation: dict[str, pd.DataFrame],
@@ -168,13 +172,16 @@ class Panel:
         past_rows = row[:, None] + np.arange(-HISTORY_HOURS, 0)
         future_rows = row[:, None] + np.arange(HORIZON_HOURS)
         history = self.y[past_rows]
+        base = utils.mean_7d(history).astype(np.float32)
         ahead = np.broadcast_to((np.arange(HORIZON_HOURS, dtype=np.float32) + 1) / HORIZON_HOURS, (len(row), HORIZON_HOURS))
         past = np.concatenate([history[..., None], self.gen[past_rows], self.cal[past_rows]], axis=-1)
-        future = np.concatenate([self.weather_forecast(region, self.ts[row]), self.cal[future_rows], ahead[..., None]], axis=-1)
+        future = np.concatenate([self.weather_forecast(region, self.ts[row]), self.cal[future_rows], ahead[..., None],
+                                 base[..., None]], axis=-1)
         return Batch(region=self.model_ids[region],
                      past=past.astype(np.float32),
                      future=future.astype(np.float32),
-                     target=self.y[future_rows])
+                     base=base,
+                     target=self.y[future_rows] - base)
 
 # --- The Temporal Fusion Transformer ----------------------------------------------------------
 class GLU(nn.Module):
@@ -316,7 +323,7 @@ def to_device(batch: Batch, device: torch.device) -> dict[str, Tensor]:
     return {k: torch.from_numpy(np.ascontiguousarray(v)).to(device) for k, v in batch.items()}
 
 def run_model(model: TFT, b: dict[str, Tensor]) -> tuple[Tensor, dict[str, Tensor]]:
-    """Quantile forecasts of %CFE / 100, (B, 168, quantiles)."""
+    """Quantile forecasts of the change from the 7-day mean, in %CFE / 100, (B, 168, quantiles)."""
     return model(b["region"], b["past"], b["future"])
 
 @torch.no_grad()
@@ -330,7 +337,7 @@ def predict(model: TFT, panel: Panel, windows: IntArray, device: torch.device,
     for i in range(0, len(windows), batch_size):
         b = to_device(panel.batch(windows[i:i + batch_size]), device)
         pred, weights = run_model(model, b)
-        preds.append(pred.float().cpu().numpy())
+        preds.append((pred + b["base"].unsqueeze(-1)).float().cpu().numpy())    # 7-day mean + change
         for k, w in weights.items():
             total = w.sum(dim=0) if k == "attention" else w.sum(dim=(0, 1)) / w.shape[1]
             sums[k] = sums.get(k, 0) + total.float().cpu().numpy()
@@ -396,7 +403,7 @@ def train(panel: Panel, train_windows: IntArray, device: torch.device, cfg: Conf
 #     fc = tft.forecast(m, "DE")                              # the 168 h after the last hour of data
 #     fc = tft.forecast(m, "DE", "2026-03-01")                # or from any hour with 168 h of data before it
 
-SAVE_FORMAT = "cfe_7day_tft/3"                  # older files (/1: correction to the 7-day mean; /2: no saved settings) are refused
+SAVE_FORMAT = "cfe_7day_tft/4"                  # older files (/1: no 7-day mean input; /2: no saved settings; /3: direct %CFE) are refused
 
 @dataclass
 class TrainedTFT:

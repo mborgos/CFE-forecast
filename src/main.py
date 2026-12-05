@@ -1,6 +1,5 @@
 """
-  baseline      naive baselines, XGBoost, LightGBM and LightGBM quantile on %CFE lags   (configs/baseline.json)
-  weather       XGBoost on lags against XGBoost on lags + GFS weather                 (configs/baseline.json)
+  baseline      naive baselines; XGBoost, XGBoost + weather, LightGBM, LightGBM quantile   (configs/baseline.json)
   tft           Temporal Fusion Transformer: train | evaluate | forecast               (configs/tft.json)
   carboncast    two-tier CarbonCast: train | evaluate | forecast | retrain-tier2       (configs/carboncast.json)
 """
@@ -14,9 +13,10 @@ import utils
 from report import RegionResult, Table, write_report
 from utils import NAIVE, QUANTILES, show
 
-RESULTS = {"baseline": "cfe_7day_baseline", "weather": "cfe_7day_weather", "tft": "cfe_7day_tft", "carboncast": "cfe_7day_carboncast"}
+RESULTS = {"baseline": "cfe_7day_baseline", "tft": "cfe_7day_tft", "carboncast": "cfe_7day_carboncast"}
 SAVED_MODEL = {"tft": "tft_model.pt", "carboncast": "carboncast_models.pt"}
-BASELINE_MODELS = {"xgboost": "XGBoost", "lightgbm": "LightGBM", "lightgbm-quantile": "LightGBM quantile"}   # --models names
+BASELINE_MODELS = {"xgboost": "XGBoost", "xgboost-weather": "XGBoost + weather", "lightgbm": "LightGBM",
+                   "lightgbm-quantile": "LightGBM quantile"}   # --models names
 
 def out_dir(model: str) -> Path:
     return utils.RESULTS_DIR / RESULTS[model]
@@ -24,47 +24,33 @@ def out_dir(model: str) -> Path:
 def naive(history: np.ndarray) -> dict[str, np.ndarray]:
     return {name: f(history) for name, f in NAIVE.items()}
 
-# --- Models trained and scored in one run: baseline, weather ---------------------------------
+# --- Models trained and scored in one run: baseline ------------------------------------------
 def run_baseline(s: argparse.Namespace):
     import cfe_7day_baseline as model
     cfg = model.Config.load(s.config)
     learned = [m for m in model.LEARNED if s.models is None or m in {BASELINE_MODELS[c] for c in s.models}]
-    results: dict[str, RegionResult] = {}
-    for region in utils.find_regions(s.regions):
-        t0 = time.time()
-        cfe = utils.load_region(region, s.start, s.end)
-        _, test_start, test_end = utils.split_dates(cfe)
-        starts, history, actual = utils.make_windows(cfe)
-        forecasts, quantiles, trees = model.run_models(cfe, starts, history, learned, cfg)
-        results[region] = RegionResult(starts, history, actual, forecasts, quantiles)
-        print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
-              + (f"trees {', '.join(trees)}, " if trees else "") + f"{time.time() - t0:.0f}s")
-    write_report(results, out_dir("baseline"), learned, quantile_model="LightGBM quantile" if "LightGBM quantile" in learned else None,
-                 save_forecasts=s.save_forecasts)
-
-def run_weather(s: argparse.Namespace):
-    import cfe_7day_weather as model
-    cfg = model.Config.load(s.config)
+    needs_weather = model.WEATHER in learned
     results: dict[str, RegionResult] = {}
     tables: list[Table] = []
-    for region in utils.find_regions(s.regions, weather=True):
+    for region in utils.find_regions(s.regions, weather=needs_weather):
         t0 = time.time()
         cfe = utils.load_region(region, s.start, s.end)
-        weather = utils.load_weather(region)
-        if weather.missing_runs:
+        weather = utils.load_weather(region) if needs_weather else None
+        if weather is not None and weather.missing_runs:
             print(f"{region}: GFS run missing from the download, treated as missing: {', '.join(weather.missing_runs)}")
         _, test_start, test_end = utils.split_dates(cfe)
         starts, history, actual = utils.make_windows(cfe)
-        forecasts, fitted, uncovered = model.run_models(cfe, weather, starts, history, cfg)
-        results[region] = RegionResult(starts, history, actual, forecasts)
-        trees = ", ".join(f"{name} {[m.n_estimators for m in ms.values()]}" for name, ms in fitted.items())
+        run = model.run_models(cfe, starts, history, learned, cfg, weather)
+        results[region] = RegionResult(starts, history, actual, run.forecasts, run.quantiles)
         print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
-              + (f"no weather for {uncovered:.1f}% of test hours, " if uncovered else "") + f"trees {trees}, {time.time() - t0:.0f}s")
-        if region == utils.SPECIAL_REGION:
+              + (f"no weather for {run.no_weather:.1f}% of test hours, " if run.no_weather else "")
+              + (f"trees {', '.join(run.trees)}, " if run.trees else "") + f"{time.time() - t0:.0f}s")
+        if region == utils.SPECIAL_REGION and run.weather_models is not None:
             tables.append(Table(f"{region}: {model.WEATHER}, share of the total gain (%)", f"{region}_weather_importance.csv",
-                                model.weather_importance(fitted[model.WEATHER]), decimals=1))
-    write_report(results, out_dir("weather"), [model.LAGS, model.WEATHER], comparisons=[(model.WEATHER, model.LAGS)],
-                 plot_models=["7-day mean", model.LAGS, model.WEATHER], by_region=True, save_forecasts=s.save_forecasts, tables=tables)
+                                model.weather_importance(run.weather_models), decimals=1))
+    write_report(results, out_dir("baseline"), learned, quantile_model="LightGBM quantile" if "LightGBM quantile" in learned else None,
+                 comparisons=[(model.WEATHER, model.LAGS)] if {model.WEATHER, model.LAGS} <= set(learned) else [],
+                 by_region=s.by_region, save_forecasts=s.save_forecasts, tables=tables)
 
 # --- Models saved after training: tft, carboncast --------------------------------------------
 def evaluate_tft(model, m, regions, save_forecasts: bool):
@@ -73,7 +59,7 @@ def evaluate_tft(model, m, regions, save_forecasts: bool):
     results = {region: RegionResult(t["starts"], t["history"], t["actual"], naive(t["history"]) | {"TFT": t["quantiles"][..., median]}, t["quantiles"])
                for region, t in test.items()}
     write_report(results, out_dir("tft"), ["TFT"], quantile_model="TFT", save_forecasts=save_forecasts,
-                 other_results=[RESULTS["baseline"], RESULTS["weather"], RESULTS["carboncast"]],
+                 other_results=[RESULTS["baseline"], RESULTS["carboncast"]],
                  tables=[Table("TFT: mean variable selection weights over the test forecasts (%)", "variable_importance.csv",
                                importance, decimals=1, view=lambda d: d * 100)],
                  figures={"variable_importance.png": plots.plot_variable_importance(importance)})
@@ -111,7 +97,7 @@ def evaluate_carboncast(model, models, regions, save_forecasts: bool):
         mae = {k: np.abs(f - t["actual"]).mean() for k, f in t["forecasts"].items()}
         print(f"{name}: {len(t['starts'])} test forecasts, MAE {mae[model.TWO_TIER]:.2f} pp (tier 1 only {mae[model.TIER1_ONLY]:.2f})")
     write_report(results, out_dir("carboncast"), [model.TIER1_ONLY, model.TWO_TIER], save_forecasts=save_forecasts,
-                 other_results=[RESULTS["baseline"], RESULTS["weather"], RESULTS["tft"]])
+                 other_results=[RESULTS["baseline"], RESULTS["tft"]])
 
 def run_carboncast(s: argparse.Namespace):
     import cfe_7day_carboncast as model
@@ -150,14 +136,13 @@ def parse_settings(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run a 7-day %CFE forecast model. `python src/main.py MODEL -h` for its options.")
     models = p.add_subparsers(dest="model_name", required=True, metavar="MODEL")
 
-    b = models.add_parser("baseline", help="naive baselines, XGBoost, LightGBM and LightGBM quantile on %%CFE lags")
-    utils.add_data_options(b)
+    b = models.add_parser("baseline", help="naive baselines; XGBoost, XGBoost + weather, LightGBM and LightGBM quantile")
+    utils.add_data_options(b, regions="every region in the data folder; with xgboost-weather, those with weather data")
     b.add_argument("--models", nargs="+", choices=list(BASELINE_MODELS), metavar="MODEL",
                    help=f"learned models to run, from: {', '.join(BASELINE_MODELS)} (default: all)")
-    w = models.add_parser("weather", help="XGBoost on lags against XGBoost on lags + GFS weather")
-    utils.add_data_options(w, regions="every region with electricity and weather data")
-    for q, name in ((b, "baseline"), (w, "baseline")):
-        q.add_argument("--config", metavar="JSON", help=f"settings file (default: configs/{name}.json)")
+    b.add_argument("--by-region", action="store_true",
+                   help="also chart every region's error by hour ahead and by hour of day (by_region/), and all regions' error by hour of day")
+    b.add_argument("--config", metavar="JSON", help="settings file (default: configs/baseline.json)")
 
     for name, title, extra in (("tft", "Temporal Fusion Transformer, one model for all regions", []),
                                ("carboncast", "two-tier CarbonCast: generation of each source, then %%CFE", ["retrain-tier2"])):
@@ -195,7 +180,7 @@ def parse_settings(argv=None) -> argparse.Namespace:
 
 def main(argv=None):
     s = parse_settings(argv)
-    {"baseline": run_baseline, "weather": run_weather, "tft": run_tft, "carboncast": run_carboncast}[s.model_name](s)
+    {"baseline": run_baseline, "tft": run_tft, "carboncast": run_carboncast}[s.model_name](s)
 
 if __name__ == "__main__":
     main()

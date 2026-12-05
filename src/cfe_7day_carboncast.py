@@ -27,19 +27,16 @@ IntArray = NDArray[np.int64]
 #   tier1_block_months on all data before the block (expanding window) and forecasts only that block.
 #   Tier 2 is trained on the blocks before the validation period, early-stopped on it and not refitted.
 # - "CarbonCast tier 1" is %CFE computed directly from the tier-1 source forecasts.
-# - Differences from CarbonCast: 168 h (7 roll-outs of 24 h instead of 4); the batch sizes of
-#   configs/carboncast.json instead of 10 (set both to 10 to match it); no day-ahead solar/wind
-#   forecasts for day 1; one training run per model instead of 3.
 # Hyperparameters in configs/carboncast.json; the settings every model shares at the top of utils.py.
 HORIZON_HOURS: int = utils.HORIZON_HOURS        # 168
-WINDOW: int = 24                            # CarbonCast: TRAINING_WINDOW_HOURS = MODEL_SLIDING_WINDOW_LEN = 24
+WINDOW: int = 24                            
 N_STEPS: int = HORIZON_HOURS // WINDOW      # 7 roll-outs of 24 h
 DATE_NAMES: list[str] = ["hour sin", "hour cos", "year sin", "year cos", "weekend"]   # CarbonCast's addDateTimeFeatures
 TWO_TIER, TIER1_ONLY = "CarbonCast", "CarbonCast tier 1"
 
 @dataclass(frozen=True)
 class Tier1Config:
-    """CarbonCast FIRST_TIER_ANN_MODEL_HYPERPARAMS (batch size: see above)."""
+    """CarbonCast FIRST_TIER_ANN_MODEL_HYPERPARAMS."""
     hidden: tuple[int, ...]
     learning_rate: float
     batch_size: int
@@ -48,7 +45,7 @@ class Tier1Config:
 
 @dataclass(frozen=True)
 class Tier2Config:
-    """CarbonCast SECOND_TIER_CNN_LSTM_MODEL_HYPERPARAMS (batch size: see above)."""
+    """CarbonCast SECOND_TIER_CNN_LSTM_MODEL_HYPERPARAMS."""
     filters: tuple[int, ...]
     kernels: tuple[int, ...]
     pool: int
@@ -63,7 +60,7 @@ class Tier2Config:
 @dataclass(frozen=True)
 class Config:
     """configs/carboncast.json"""
-    weather_delay_hours: int        # as in cfe_7day_tft.py: 0 uses the 00z run of the forecast day
+    weather_delay_hours: int
     tier1_block_months: int         # tier 1 is retrained before every block of this many months
     min_tier1_train_months: int     # data tier 1 needs before its first block (CarbonCast: 1 year)
     min_tier2_train_months: int     # tier-1 forecasts tier 2 needs before the validation period
@@ -81,7 +78,7 @@ class Config:
 @dataclass
 class Region:
     name: str
-    cfe: pd.Series                          # %CFE, every hour
+    cfe: pd.Series
     gen: pd.DataFrame                       # generation (MW) of every source the region has, every hour
     weather: WeatherRuns
     blocks: list[tuple[pd.Timestamp, pd.Timestamp]] = field(default_factory=list)   # tier-1 blocks [start, end), oldest first
@@ -93,6 +90,9 @@ class Region:
     def rows(self, hours: IntArray) -> IntArray:
         return hours - self.hour0
 
+# CarbonCast: firstTierConfig.json, TRAIN_TEST_PERIOD (PERIOD_0-3, each a DATASET_LIMITER row count and NUM_TEST_DAYS),
+# looped over in firstTierForecasts.py, runFirstTier. The blocks are computed from the region's data instead of
+# written by hand, so that any region and data period works; the last two are this project's validation and test periods.
 def make_blocks(cfe: pd.Series, cfg: Config) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
     """Tier-1 blocks, oldest first: the test period, the validation period and cfg.tier1_block_months
     blocks before them, back to cfg.min_tier1_train_months after the start of the data."""
@@ -109,11 +109,9 @@ def make_blocks(cfe: pd.Series, cfg: Config) -> list[tuple[pd.Timestamp, pd.Time
     return sorted(blocks)
 
 def date_features(hours: IntArray) -> FloatArray:
-    """(..., 5) date features of hours since 1970-01-01, as CarbonCast's addDateTimeFeatures
-    (hour of day and time of year as sin/cos, weekend 0/1), mapped to 0-1 like its min-max scaling."""
     hour = 2 * np.pi * (hours % 24) / 24
     year = 2 * np.pi * hours / (365.25 * 24)
-    weekend = ((hours // 24 + 3) % 7 >= 5).astype(np.float64)     # 1970-01-01 was a Thursday (weekday 3)
+    weekend = ((hours // 24 + 3) % 7 >= 5).astype(np.float64)
     sincos = (np.stack([np.sin(hour), np.cos(hour), np.sin(year), np.cos(year)], axis=-1) + 1) / 2
     return np.concatenate([sincos, weekend[..., None]], axis=-1).astype(np.float32)
 
@@ -185,6 +183,9 @@ class CNNLSTM(nn.Module):
         seq, _ = self.lstm(z.unsqueeze(1).repeat(1, WINDOW, 1))
         return self.out(self.drop(seq[:, -1]))
 
+# CarbonCast: the training part of firstTierForecasts.py, trainANN and secondTierForecasts.py, trainModel: Keras model.fit
+# with EarlyStopping, ModelCheckpoint (keep the best epoch) and, for tier 2, ReduceLROnPlateau. Rewritten as a PyTorch
+# loop, which has no model.fit or callbacks.
 def fit(model: nn.Module, x: FloatArray, y: FloatArray, x_val: FloatArray, y_val: FloatArray, device: torch.device,
         lr: float, batch_size: int, epochs: int, patience: int, reduce_lr: tuple[int, float] | None = None,
         seed: int = 0) -> tuple[nn.Module, int, float]:
@@ -278,8 +279,8 @@ def forecast_source(r: Region, source: str, m: SourceModel, day_starts: IntArray
 
 @dataclass
 class Tier1Forecasts:
-    first_day: int                          # days since 1970-01-01 of the first forecast
-    values: NDArray[np.float64]             # (day, 168, source) MW, one forecast from 00 UTC of every day of the blocks
+    first_day: int
+    values: NDArray[np.float64]
     sources: list[str]
 
     def at(self, start_day: IntArray, ahead: IntArray) -> NDArray[np.float64]:
@@ -544,7 +545,6 @@ def load_model(path: str | Path, device: str = "cpu") -> dict[str, RegionModel]:
 def model_device(m: RegionModel) -> torch.device:
     return next(m.tier2.parameters()).device
 
-# --- Using a trained model: scores and forecasts ----------------------------------------------
 class TestForecasts(TypedDict):
     starts: pd.DatetimeIndex        # utils.make_windows of the test period
     history: np.ndarray

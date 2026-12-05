@@ -1,0 +1,31 @@
+inputs,variable,weight
+past 168 h,%CFE,0.0614
+past 168 h,coal share,0.0148
+past 168 h,nat_gas share,0.0677
+past 168 h,oil share,0.043
+past 168 h,nuclear share,0.0096
+past 168 h,hydro share,0.0315
+past 168 h,solar share,0.0419
+past 168 h,wind share,0.323
+past 168 h,geothermal share,0.0105
+past 168 h,biomass share,0.0478
+past 168 h,other share,0.0113
+past 168 h,hour sin,0.0146
+past 168 h,hour cos,0.0185
+past 168 h,weekday sin,0.0209
+past 168 h,weekday cos,0.0136
+past 168 h,day of year sin,0.0468
+past 168 h,day of year cos,0.2232
+next 168 h,wind speed forecast,0.6452
+next 168 h,temperature forecast,0.0666
+next 168 h,dew point forecast,0.029
+next 168 h,solar radiation forecast,0.0209
+next 168 h,precipitation forecast,0.0163
+next 168 h,hour sin,0.0282
+next 168 h,hour cos,0.0265
+next 168 h,weekday sin,0.0186
+next 168 h,weekday cos,0.0185
+next 168 h,day of year sin,0.0268
+next 168 h,day of year cos,0.0356
+next 168 h,hours ahead,0.0401
+next 168 h,7-day mean,0.0279

@@ -1,18 +1,20 @@
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
 import xgboost as xgb
 import utils
-from utils import HORIZON_DAYS, HORIZON_HOURS, NAIVE, QUANTILES
+from utils import HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, WEATHER_COLUMNS, Weather
 
-LEARNED = ["XGBoost", "LightGBM", "LightGBM quantile"]          # the models compared with the best naive baseline
+LAGS, WEATHER = "XGBoost", "XGBoost + weather"
+LEARNED = [LAGS, WEATHER, "LightGBM", "LightGBM quantile"]      # the models compared with the best naive baseline
 
 @dataclass(frozen=True)
 class Config:
-    """configs/baseline.json. cfe_7day_weather.py uses the same XGBoost settings."""
+    """configs/baseline.json. XGBoost and XGBoost + weather use the same XGBoost settings."""
     xgboost: dict[str, Any]         # XGBRegressor parameters
     lightgbm: dict[str, Any]        # LGBMRegressor parameters, matched to XGBoost's
     max_trees: int                  # early stopping: at most this many trees,
@@ -68,7 +70,7 @@ def block_rows(block: str, n_forecasts: int) -> np.ndarray:
 FeatureFn = Callable[[pd.DatetimeIndex, np.ndarray], np.ndarray]     # (starts, history) -> one row per (forecast, hour ahead)
 
 def fit_xgb(cfe: pd.Series, cfg: Config, features: FeatureFn = make_features) -> dict[str, xgb.XGBRegressor]:
-    """features: the feature builder; cfe_7day_weather.py passes one that adds weather columns."""
+    """features: the feature builder; XGBoost + weather passes one that adds weather columns (with_weather)."""
     val_start, test_start, _ = utils.split_dates(cfe)
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
     X, y = features(starts, history), (actual - utils.mean_7d(history)).ravel()
@@ -90,6 +92,60 @@ def xgb_forecast(models: dict[str, xgb.XGBRegressor], starts: pd.DatetimeIndex, 
         rows = block_rows(block, len(starts))
         correction[rows] = model.predict(X[rows])
     return np.clip(utils.mean_7d(history) + correction.reshape(len(starts), HORIZON_HOURS), 0, 100)
+
+# --- XGBoost + weather -----------------------------------------------------------------------
+# The XGBoost above (same target, two models, settings, training windows, early stopping and refit),
+# given 11 more inputs built from the GFS forecasts. Needs the region's weather data.
+# The GFS runs come from utils.load_weather, which describes the files and repairs them.
+# - Which run a forecast uses (CarbonCast's convention): a forecast starting on day D uses the 00 UTC
+#   run of day D. That run is published few hours after 00 UTC, so a forecast starting at
+#   00 UTC is given it slightly before it could be had in real time. A test forecast (00 UTC start)
+#   needs leads 0-167, exactly one run. A training forecast starting at hh UTC needs leads
+#   hh..hh+167: its last hh hours are past the end of the run, and their weather features are
+#   missing (NaN), which XGBoost handles natively.
+# - Weather features (11), appended to the 46 lag features, one row per (forecast, hour ahead):
+#     at the target hour (5)        forecast wind speed, temperature, dew point, solar radiation and
+#                                   precipitation for the target time
+#     against the last 7 days (5)   each of those minus its mean at the same hour of day over the 7 days
+#                                   of history. For the history, each day's own run at leads 0-23, the
+#                                   closest thing to observed weather in the files.
+#     forecast lead (1)             hours from the run (00 UTC of the start day) to the target time
+
+FEATURE_NAMES = list(WEATHER_COLUMNS) + [f"{v} against last 7 days" for v in WEATHER_COLUMNS] + ["forecast lead"]
+N_LAG_FEATURES = 46
+
+def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
+    """(forecast * hour ahead, 11) weather features, rows in the order of make_features."""
+    n, hours_ahead = len(starts), np.arange(HORIZON_HOURS)
+    run = ((starts.normalize() - weather.first_run) // pd.Timedelta(days=1)).to_numpy()
+    lead = starts.hour.to_numpy()[:, None] + hours_ahead                        # (n, HORIZON_HOURS)
+    at_target = utils.take(weather.runs, run[:, None], lead)                    # (n, HORIZON_HOURS, variable)
+
+    first_day = weather.runs[:, :24].reshape(-1, len(WEATHER_COLUMNS))          # each day's own run, leads 0-23
+    start_hour = ((starts - weather.first_run) // pd.Timedelta(hours=1)).to_numpy()
+    past = utils.take(first_day, start_hour[:, None] + np.arange(-HISTORY_HOURS, 0))  # (n, HISTORY_HOURS, variable)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)                         # all 7 days missing -> NaN
+        profile = np.nanmean(past.reshape(n, 7, 24, -1), axis=1)                # 7-day mean by hour of day
+    against_week = at_target - profile[:, hours_ahead % 24]
+
+    features = np.concatenate([at_target, against_week, lead[..., None].astype(np.float32)], axis=2)
+    return features.reshape(n * HORIZON_HOURS, len(FEATURE_NAMES)).astype(np.float32)
+
+def with_weather(weather: Weather) -> FeatureFn:
+    """The feature builder for fit_xgb and xgb_forecast: the 46 lag features, then the weather."""
+    return lambda starts, history: np.hstack([make_features(starts, history), weather_features(weather, starts)])
+
+def weather_importance(models) -> pd.DataFrame:
+    """Share of the total gain (%) of each weather feature and of the lag features together, per model."""
+    table = {}
+    for block, model in models.items():
+        gain = model.get_booster().get_score(importance_type="total_gain")
+        gain = np.array([gain.get(f"f{i}", 0.0) for i in range(N_LAG_FEATURES + len(FEATURE_NAMES))])
+        share = gain / gain.sum() * 100
+        table[block] = pd.Series(np.r_[share[:N_LAG_FEATURES].sum(), share[N_LAG_FEATURES:]],
+                                 index=[f"{N_LAG_FEATURES} lag and calendar features"] + FEATURE_NAMES)
+    return pd.DataFrame(table)
 
 # --- LightGBM on lags -------------------------------------------------------------------------
 # Predicts %CFE directly, with one model for all hours ahead (hours ahead is one of its features).
@@ -123,17 +179,31 @@ def lgb_quantile_forecast(models_by_q: dict[float, lgb.LGBMRegressor], starts: p
     return np.sort(np.stack([lgb_forecast(m, starts, history) for m in models_by_q.values()], axis=-1), axis=-1)
 
 # --- All learned models of one region ---------------------------------------------------------
-def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray, learned: list[str],
-               cfg: Config) -> tuple[dict[str, np.ndarray], np.ndarray | None, list[str]]:
-    """Fit the learned models given on a region's data and forecast the windows (starts, history): the
-    forecasts of the naive baselines and of each model, LightGBM quantile's quantiles, and the number
-    of trees of each model."""
+class Run(NamedTuple):
+    forecasts: dict[str, np.ndarray]                # the naive baselines and each learned model, (forecast, hour ahead)
+    quantiles: np.ndarray | None                    # LightGBM quantile's, (forecast, hour ahead, quantile)
+    trees: list[str]                                # the number of trees of each model, for the log
+    weather_models: dict[str, xgb.XGBRegressor] | None  # XGBoost + weather's models, for weather_importance
+    no_weather: float                               # share (%) of the test hours without weather
+
+def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray, learned: list[str], cfg: Config,
+               weather: Weather | None = None) -> Run:
+    """Fit the learned models given on a region's data and forecast the windows (starts, history).
+    weather: the region's utils.load_weather, needed by XGBoost + weather."""
     forecasts = {name: f(history) for name, f in NAIVE.items()}
-    quantiles, trees = None, []
-    if "XGBoost" in learned:
+    quantiles, trees, weather_models, no_weather = None, [], None, 0.0
+    if LAGS in learned:
         models = fit_xgb(cfe, cfg)
-        forecasts["XGBoost"] = xgb_forecast(models, starts, history)
-        trees.append(f"XGBoost {[m.n_estimators for m in models.values()]}")
+        forecasts[LAGS] = xgb_forecast(models, starts, history)
+        trees.append(f"{LAGS} {[m.n_estimators for m in models.values()]}")
+    if WEATHER in learned:
+        if weather is None:
+            raise ValueError(f"{WEATHER} needs the region's weather data")
+        features = with_weather(weather)
+        weather_models = fit_xgb(cfe, cfg, features)
+        forecasts[WEATHER] = xgb_forecast(weather_models, starts, history, features)
+        no_weather = float(np.isnan(weather_features(weather, starts)[:, 0]).mean() * 100)
+        trees.append(f"{WEATHER} {[m.n_estimators for m in weather_models.values()]}")
     if "LightGBM" in learned:
         model = fit_lgb(cfe, cfg)
         forecasts["LightGBM"] = lgb_forecast(model, starts, history)
@@ -143,4 +213,4 @@ def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray, le
         quantiles = lgb_quantile_forecast(by_q, starts, history)
         forecasts["LightGBM quantile"] = quantiles[..., QUANTILES.index(0.5)]
         trees.append(f"LightGBM quantile {[m.n_estimators for m in by_q.values()]}")
-    return forecasts, quantiles, trees
+    return Run(forecasts, quantiles, trees, weather_models, no_weather)
