@@ -102,7 +102,7 @@ def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> tuple[dict[s
 def xgb_forecast(models: dict[str, xgb.XGBRegressor], starts: pd.DatetimeIndex, history: np.ndarray,
                  features: FeatureFn = make_features) -> np.ndarray:
     X, _ = features(starts, history)
-    correction = np.empty(len(X))
+    correction = np.zeros(len(X))
     for block, model in models.items():
         rows = block_rows(block, len(starts))
         correction[rows] = model.predict(X[rows])

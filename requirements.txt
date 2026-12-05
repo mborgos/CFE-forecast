@@ -21,3 +21,7 @@ torch==2.15.0
 plotly==7.2.0
 nbformat==5.11.1
 ipykernel==7.4.0
+# src/utils.py
+huggingface_hub==2.6.0
+# src/interp.ipynb
+shap==0.54.1
