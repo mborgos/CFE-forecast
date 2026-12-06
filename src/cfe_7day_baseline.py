@@ -211,7 +211,8 @@ def main(argv=None):
             q_scores[region] = utils.score_quantiles(actual, quantiles)
         mean_cfe[region] = actual.mean()
         if settings.save_forecasts:
-            utils.forecast_table(starts, actual, forecasts, quantiles).to_csv(OUT_DIR / "forecasts" / f"{region}_forecasts.csv", index=False, float_format="%.3f")
+            saved_quantiles = {"LightGBM quantile": quantiles} if quantiles is not None else None
+            utils.forecast_table(starts, actual, forecasts, saved_quantiles).to_csv(OUT_DIR / "forecasts" / f"{region}_forecasts.csv", index=False, float_format="%.3f")
         print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
               + (f"trees {', '.join(trees)}, " if trees else "") + f"{time.time() - t0:.0f}s")
         if region == SPECIAL_REGION:
