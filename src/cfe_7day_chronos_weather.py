@@ -14,7 +14,7 @@ import pandas as pd
 
 import plots
 import utils
-from cfe_7day_chronos import CHRONOS, SIZES, CONTEXT_HOURS, Run, chronos_forecast, contexts, load_chronos, scores
+from cfe_7day_chronos import CHRONOS, SIZES, CONTEXT_HOURS, Run, chronos_forecast_progress, contexts, load_chronos, scores
 from utils import HORIZON_HOURS, INTERVAL, NAIVE, QUANTILES, SPECIAL_REGION, WEATHER_COLUMNS, Weather, show
 
 OUT_DIR = utils.RESULTS_DIR / "cfe_7day_chronos_weather"
@@ -46,12 +46,15 @@ def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.
              "future_covariates": {v: future[i, :, j] for j, v in enumerate(VARIABLES)}}
             for i, target in enumerate(context)]
 
-def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int) -> dict[str, np.ndarray]:
+def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int,
+                      period: str = "test") -> dict[str, np.ndarray]:
     """Chronos-2 forecasts without and with the weather: {model: (forecast, hour ahead, quantile)}."""
     # With the weather a forecast is 6 series, so a batch holds ~10 forecasts: as fast on an M4, far less memory
     context = contexts(cfe, starts, context_hours)
-    return {CHRONOS: chronos_forecast(pipeline, context),
-            CHRONOS_WX: chronos_forecast(pipeline, weather_inputs(weather, starts, context))}
+    without = chronos_forecast_progress(pipeline, context, f"{period:10} {CHRONOS}")
+    print(f"    {period:10} preparing weather covariates...", flush=True)
+    inputs = weather_inputs(weather, starts, context)
+    return {CHRONOS: without, CHRONOS_WX: chronos_forecast_progress(pipeline, inputs, f"{period:10} {CHRONOS_WX}")}
 
 
 # --- Calibrated intervals -----------------------------------------------------------------------
@@ -115,31 +118,41 @@ def main(argv=None):
     context_hours = CONTEXT_HOURS or pipeline.model_context_length
     print(f"{CHRONOS} ({SIZES[CHRONOS]}) on {pipeline.model.device}, context {context_hours} h, covariates: {', '.join(VARIABLES)}")
 
-    runs = {}
-    for region in regions:
+    print(f"{len(regions)} regions: {', '.join(regions)}\n", flush=True)
+    runs, t_start = {}, time.time()
+    for k, region in enumerate(regions, 1):
         t0 = time.time()
+        print(f"[{k}/{len(regions)}] {region}: loading %CFE and weather...", flush=True)
         cfe = utils.load_region(region, settings.start, settings.end)
         weather = utils.load_weather(region)
         if weather.missing_runs:
-            print(f"{region}: GFS run missing from the download, treated as missing: {', '.join(weather.missing_runs)}")
+            print(f"    GFS run missing from the download, treated as missing: {', '.join(weather.missing_runs)}")
         val_start, test_start, test_end = utils.split_dates(cfe)
         starts, history, actual = utils.make_windows(cfe)
         val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
+
+        # Checked before the slow Chronos step, so a missing file shows up straight away
+        saved, _ = utils.load_saved_forecasts(WEATHER_SCRIPT, region, starts, actual)
+        found = [m for m in (LAGS, XGB_WX) if m in saved]
+        print(f"    saved XGBoost forecasts: {', '.join(found) if found else 'NONE'}"
+              + ("" if XGB_WX in saved else f"  <-- run `python src/{WEATHER_SCRIPT}.py --save-forecasts` first"), flush=True)
+        print(f"    {len(starts)} test and {len(val_starts)} validation forecasts", flush=True)
+
         forecasts = {name: f(history) for name, f in NAIVE.items()}
-        quantiles = chronos_quantiles(pipeline, cfe, weather, starts, context_hours)
-        val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours)
+        quantiles = chronos_quantiles(pipeline, cfe, weather, starts, context_hours, "test")
+        val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, "validation")
         for name in list(quantiles):
             forecasts[name] = quantiles[name][..., QUANTILES.index(0.5)]
             quantiles[name + CALIBRATED] = utils.calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
-        saved, _ = utils.load_saved_forecasts(WEATHER_SCRIPT, region, starts, actual)
-        forecasts |= {m: saved[m] for m in (LAGS, XGB_WX) if m in saved}
+        forecasts |= {m: saved[m] for m in found}
         runs[region] = Run(starts, history, actual, forecasts, quantiles)
         uncovered = {period: np.isnan(utils.forecast_weather(weather, s)[..., 0]).mean() * 100
                      for period, s in (("test", starts), ("validation", val_starts))}
-        print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
-              f"{len(val_starts)} validation forecasts, "
+        elapsed = time.time() - t_start
+        eta = elapsed / k * (len(regions) - k)
+        print(f"    done: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, "
               + "".join(f"no weather for {u:.1f}% of {period} hours, " for period, u in uncovered.items() if u)
-              + ("XGBoost forecasts loaded, " if saved else "no saved XGBoost forecasts, ") + f"{time.time() - t0:.0f}s")
+              + f"{time.time() - t0:.0f}s | total {elapsed / 60:.1f} min, ~{eta / 60:.1f} min left\n", flush=True)
 
     # Compare an XGBoost model only if every region has its saved forecasts
     xgb_models = [m for m in (LAGS, XGB_WX) if all(m in run.forecasts for run in runs.values())]
@@ -149,6 +162,14 @@ def main(argv=None):
               f"baselines only. Run `python src/{WEATHER_SCRIPT}.py --save-forecasts` first, with the same --regions, --start and --end.")
     models = list(NAIVE) + xgb_models + [CHRONOS, CHRONOS_WX]
 
+    print("Saving forecasts and figures, then the report...", flush=True)
+    # Error by hour of day (local time) in every region, as all_regions_error_by_hour_of_day.png of cfe_7day_weather.py,
+    # for the two models with weather (Chronos-2 + weather alone if the XGBoost forecasts are missing)
+    by_hour = {region: utils.error_by_hour_of_day(region, run.starts, run.actual, {m: run.forecasts[m] for m in models})
+               for region, run in runs.items()}
+    plots.save_figure(plots.plot_regions_by_hour_of_day(by_hour, [m for m in (XGB_WX, CHRONOS_WX) if m in models]),
+                      OUT_DIR / "all_regions_error_by_hour_of_day.png")
+    utils.save_table(pd.concat(by_hour, names=["region"]).round(4), OUT_DIR / "mae_by_hour_of_day.csv")
     for region, run in runs.items():
         if settings.save_forecasts:
             utils.forecast_table(run.starts, run.actual, {m: run.forecasts[m] for m in models},

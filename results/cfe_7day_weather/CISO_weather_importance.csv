@@ -1,13 +1,13 @@
 ,day 1,days 2-7
-46 lag and calendar features,74.91,52.56
-wind speed,0.87,1.28
-temperature,1.91,5.04
-dew point,2.27,3.69
-solar radiation,1.23,1.31
-precipitation,2.97,2.29
-wind speed against last 7 days,5.78,13.17
-temperature against last 7 days,2.9,12.96
-dew point against last 7 days,1.92,1.51
-solar radiation against last 7 days,3.61,4.54
-precipitation against last 7 days,1.08,1.62
-forecast lead,0.54,0.03
+46 lag and calendar features,74.4,52.71
+wind speed,0.98,1.78
+temperature,1.99,4.74
+dew point,2.47,3.56
+solar radiation,1.21,1.56
+precipitation,3.08,2.71
+wind speed against last 7 days,5.5,11.49
+temperature against last 7 days,2.96,13.44
+dew point against last 7 days,1.97,2.2
+solar radiation against last 7 days,3.54,4.54
+precipitation against last 7 days,1.1,1.24
+forecast lead,0.8,0.03
