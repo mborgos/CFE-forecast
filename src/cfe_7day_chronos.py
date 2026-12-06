@@ -56,6 +56,20 @@ def chronos_forecast(pipeline: Chronos2Pipeline, context: list[np.ndarray] | lis
     q = torch.stack(q)[:, 0].float().cpu().numpy()             # the single target variate: (forecast, hour ahead, quantile)
     return np.sort(np.clip(q, 0, 100), axis=-1)
 
+def chronos_forecast_progress(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict], label: str) -> np.ndarray:
+    """chronos_forecast in chunks of one batch each, printing a progress line that updates after each chunk.
+    A chunk is as many forecasts as fit in one batch (each covariate counts as a series), so it is no slower."""
+    first = context[0]
+    series = 1 + len(first.get("past_covariates", {})) if isinstance(first, dict) else 1
+    chunk = max(1, BATCH_SIZE // series)
+    out, t0 = [], time.time()
+    for i in range(0, len(context), chunk):
+        out.append(chronos_forecast(pipeline, context[i:i + chunk]))
+        print(f"\r    {label}: {min(i + chunk, len(context))}/{len(context)} forecasts, {time.time() - t0:.0f}s",
+              end="", flush=True)
+    print()
+    return np.concatenate(out)
+
 
 # --- Run ----------------------------------------------------------------------------------------
 
@@ -135,31 +149,40 @@ def main(argv=None):
     print(", ".join(f"{name} ({SIZES[name]}) on {p.model.device}, context {context_hours[name]} h" for name, p in pipelines.items())
           + f"; {CHRONOS_7D}: {SIZES[CHRONOS]}, context {HISTORY_HOURS} h")
 
-    runs = {}
-    for region in regions:
+    print(f"{len(regions)} regions: {', '.join(regions)}\n", flush=True)
+    runs, t_start = {}, time.time()
+    for k, region in enumerate(regions, 1):
         t0 = time.time()
+        print(f"[{k}/{len(regions)}] {region}: loading %CFE...", flush=True)
         cfe = utils.load_region(region, settings.start, settings.end)
         _, test_start, test_end = utils.split_dates(cfe)
         starts, history, actual = utils.make_windows(cfe)
+
+        # Checked before the slow Chronos step, so a missing file shows up straight away
+        saved, saved_quantiles = utils.load_saved_forecasts(BASELINE, region, starts, actual)
+        learned = [m for m in saved if m not in NAIVE]          # the naive ones are recomputed below
+        print(f"    saved baseline forecasts: {', '.join(learned) if learned else 'NONE'}"
+              + ("" if learned else f"  <-- run `python src/{BASELINE}.py --save-forecasts` first"), flush=True)
+        print(f"    {len(starts)} test forecasts", flush=True)
+
         forecasts = {name: f(history) for name, f in NAIVE.items()}
         quantiles, shortest = {}, {}
         for name, pipeline in pipelines.items():
             context = contexts(cfe, starts, context_hours[name])
-            quantiles[name] = chronos_forecast(pipeline, context)
+            quantiles[name] = chronos_forecast_progress(pipeline, context, name)
             shortest[name] = min(len(c) for c in context)
-        quantiles[CHRONOS_7D] = chronos_forecast(pipelines[CHRONOS], list(history.astype(np.float32)))
+        quantiles[CHRONOS_7D] = chronos_forecast_progress(pipelines[CHRONOS], list(history.astype(np.float32)), CHRONOS_7D)
         for name in CHRONOS_MODELS:
             forecasts[name] = quantiles[name][..., QUANTILES.index(0.5)]
-        saved, saved_quantiles = utils.load_saved_forecasts(BASELINE, region, starts, actual)
-        learned = [m for m in saved if m not in NAIVE]          # the naive ones are recomputed above
         forecasts |= {m: saved[m] for m in learned}
         quantiles |= saved_quantiles
         runs[region] = Run(starts, history, actual, forecasts, quantiles)
         short = [f"{name} context only {n} h for the first forecast" for name, n in shortest.items() if n < context_hours[name]]
-        print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
+        elapsed = time.time() - t_start
+        eta = elapsed / k * (len(regions) - k)
+        print(f"    done: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, "
               + "".join(f"{s}, " for s in short)
-              + (f"baseline forecasts: {', '.join(learned)}, " if learned else "no saved baseline forecasts, ")
-              + f"{time.time() - t0:.0f}s")
+              + f"{time.time() - t0:.0f}s | total {elapsed / 60:.1f} min, ~{eta / 60:.1f} min left\n", flush=True)
 
     # Compare a learned baseline only if every region has its saved forecasts
     learned = [m for m in runs[regions[0]].forecasts if m not in NAIVE and m not in CHRONOS_MODELS
@@ -173,6 +196,7 @@ def main(argv=None):
         for m in set(run.quantiles) - set(CHRONOS_MODELS) - set(learned):
             del run.quantiles[m]
 
+    print("Saving forecasts and figures, then the report...", flush=True)
     for region, run in runs.items():
         if settings.save_forecasts:
             utils.forecast_table(run.starts, run.actual, {m: run.forecasts[m] for m in list(NAIVE) + learned + CHRONOS_MODELS},
