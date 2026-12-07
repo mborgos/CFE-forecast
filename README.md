@@ -13,7 +13,8 @@ On macOS, XGBoost and LightGBM also need the OpenMP runtime: `brew install libom
 `src/data_collection.py` downloads, for one or many regions:
 
 - **electricity**: hourly generation per source from EIA (US), ENTSO-E (Europe) and
-  Open Electricity (Australia), plus carbon intensity and emissions files;
+  AEMO (Australia), plus carbon intensity and emissions files;
+- **interchange**: hourly imports and exports between each region and its neighbours, from the same providers;
 - **weather**: NOAA GFS 0.25° forecasts from the public AWS bucket (no account needed),
   averaged over each region's bounding box, with a **168 h** horizon.
 
@@ -26,7 +27,6 @@ To download the data create a `config.env` file in the repository folder, next t
 ```
 EIA_API_KEY=...                 # US regions (https://www.eia.gov/opendata/)
 ENTSOE_API_KEY=...              # European regions (ENTSO-E Transparency Platform)
-OPENELECTRICITY_API_KEY=...     # Australian regions (https://platform.openelectricity.org.au)
 DOWNLOADED_REGIONS=CISO,DE,PL   # comma separated; empty = all 22 regions
 START=2026-01-01                # first day
 END=2026-01-31                  # last day
@@ -34,7 +34,7 @@ OUT_DIR=data                    # default: data, in the repository folder (local
 GFS_RESOLUTION=0p25             # 0p25, 0p50 or 1p00
 ```
 
-Weather needs no key, while electricity needs only the key of the providers your regions use.
+Weather and the Australian regions need no key, while electricity for the US and Europe needs only the key of the providers your regions use.
 
 Regions available: CISO, PJM, ERCO, ISNE, NYISO, FPL, BPAT, MISO, SWPP, SOCO, DE, NL, ES, SE, PL, FR, BE, FI, DK-DK2,
 AUS_QLD, AUS_NSW, AUS_SA.
@@ -45,6 +45,7 @@ Created `config.env` is for the data downloading purpose only.
 
 ```bash
 python src/data_collection.py electricity
+python src/data_collection.py interchange
 python src/data_collection.py weather
 ```
 
