@@ -155,7 +155,7 @@ def main(argv=None):
         t0 = time.time()
         print(f"[{k}/{len(regions)}] {region}: loading %CFE...", flush=True)
         cfe = utils.load_region(region, settings.start, settings.end)
-        _, test_start, test_end = utils.split_dates(cfe)
+        _, test_start, test_end = utils.split_dates(cfe.index)
         starts, history, actual = utils.make_windows(cfe)
 
         # Checked before the slow Chronos step, so a missing file shows up straight away
