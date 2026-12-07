@@ -1,17 +1,9 @@
-"""Shared by the 7-day %CFE forecast scripts: the settings they all use, the electricity and GFS weather
-data, the forecast windows, the naive baselines, the scores, and the command-line and output helpers.
-The figures are in plots.py.
-
-It does not import XGBoost or LightGBM (on macOS their OpenMP runtime clashes with torch's)."""
 from collections.abc import Sequence
-from pathlib import Path
-from typing import NamedTuple
-import argparse
 from functools import cache
-from typing import cast
-
-import huggingface_hub
-
+import json
+from pathlib import Path
+from typing import Any, NamedTuple, cast
+import warnings
 import numpy as np
 import pandas as pd
 
@@ -39,20 +31,80 @@ DAY_LABELS = [f"day {k}" for k in range(1, HORIZON_DAYS + 1)] + ["all"]
 INTERVAL = round((QUANTILES[-1] - QUANTILES[0]) * 100)    # % of actuals the lowest-to-highest quantile interval should hold
 
 ROOT = Path(__file__).resolve().parents[1]     # the repository
-#DATA_DIR = ROOT / "data"            # where data_collection.py writes
+CONFIG_DIR = ROOT / "configs"       # hyperparameters, one JSON file per model family
+RESULTS_DIR = ROOT / "results"      # each baseline writes to its own folder here
+
+# Names of the learned models, in every table, figure and saved forecast
+XGB, XGB_WX = "XGBoost", "XGBoost + weather"
+LGB, LGB_Q = "LightGBM", "LightGBM quantile"
+CHRONOS, CHRONOS_SMALL, CHRONOS_7D = "Chronos-2", "Chronos-2 small", "Chronos-2 (7 days)"
+CHRONOS_WX = "Chronos-2 + weather"
+CALIBRATED = " (calibrated)"        # suffix for a model's calibrated intervals
+
+def load_config(name: str) -> dict[str, Any]:
+    """The hyperparameters in configs/<name>.json."""
+    return json.loads((CONFIG_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+def results_dir(baseline: str) -> Path:
+    """Where main.py writes the results of a baseline, e.g. results/cfe_7day_weather."""
+    return RESULTS_DIR / f"cfe_7day_{baseline}"
+
+
+# --- Where the data is ------------------------------------------------------------------------
+# Either data/ in the repository, where data_collection.py writes, or the Hugging Face dataset, which is downloaded
+# once and cached. A run reads everything from one of the two and never mixes them.
+
+LOCAL_DATA_DIR = ROOT / "data"
+HF_DATASET = "borgos/cfe-forecast"
+_data_dir: Path | None = None       # set by use_data
+
+def electricity_file(folder: Path, region: str) -> Path:
+    return folder / region / f"{region}_lifecycle_emissions.csv"
+
+def weather_file(folder: Path, region: str) -> Path:
+    return folder / region / "weather_data" / f"{region}_aggregated_weather_data.csv"
+
+def regions_in(folder: Path, weather: bool = False) -> list[str]:
+    """The regions with electricity data in folder, and with weather=True also GFS weather. None if there is no folder."""
+    if not folder.is_dir():
+        return []
+    return sorted(f.name for f in folder.iterdir() if electricity_file(folder, f.name).exists()
+                  and (not weather or weather_file(folder, f.name).exists()))
+
 @cache
-def GET_DATA_DIR():
-    return Path(huggingface_hub.snapshot_download('borgos/cfe-forecast', repo_type="dataset"))
-RESULTS_DIR = ROOT / "results"      # each script writes to its own folder here
+def hf_data_dir() -> Path:
+    import huggingface_hub              # only needed without local data
+    return Path(huggingface_hub.snapshot_download(HF_DATASET, repo_type="dataset"))
+
+def use_data(source: str = "auto", regions: Sequence[str] | None = None, weather: bool = False) -> Path:
+    """Choose the data folder that the loaders below read. source: "local" (data/), "hf" (the Hugging Face dataset),
+    or "auto": data/ if it holds what the run needs, otherwise the Hugging Face dataset. The run needs electricity
+    data, and with weather=True GFS weather, for every one of regions, or for at least one region if none are given."""
+    global _data_dir
+    if source == "auto":
+        local = regions_in(LOCAL_DATA_DIR, weather)
+        unknown = sorted(set(regions or []) - set(REGION_TZ) - set(regions_in(LOCAL_DATA_DIR)))
+        if unknown:                     # a typo should not start a download
+            raise SystemExit(f"Unknown region {', '.join(unknown)}. Choose from: {', '.join(sorted(REGION_TZ))}")
+        source = "local" if (set(regions) <= set(local) if regions else local) else "hf"
+        if source == "hf" and regions_in(LOCAL_DATA_DIR):
+            print(f"{shown_path(LOCAL_DATA_DIR)}/ does not have the {'electricity and weather' if weather else 'electricity'} "
+                  "data this run needs")
+    _data_dir = LOCAL_DATA_DIR if source == "local" else hf_data_dir()
+    print(f"data: {shown_path(_data_dir)}" + (f" (Hugging Face dataset {HF_DATASET})" if source == "hf" else ""))
+    return _data_dir
+
+def GET_DATA_DIR() -> Path:
+    """The folder chosen with use_data; without a choice, as in the notebooks, use_data("auto")."""
+    return _data_dir or use_data()
 
 
 # --- The %CFE series --------------------------------------------------------------------------
-
 def load_cfe(region: str, cfe_sources: list[str] = CFE_SOURCES, start: str | None = None, end: str | None = None):
     """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes:
     every hour present, no gaps and no negative generation. An hour with no generation at all takes the
     previous hour's value. start and end (dates such as "2024-01-01", end included) keep only that period."""
-    df = pd.read_csv(GET_DATA_DIR() / region / f"{region}_lifecycle_emissions.csv", index_col=0, parse_dates=["UTC time"])
+    df = pd.read_csv(electricity_file(GET_DATA_DIR(), region), index_col=0, parse_dates=["UTC time"])
     gen = df.set_index("UTC time").drop(columns="carbon_intensity")
     total = gen.sum(axis=1).replace(0, np.nan)
     cfe = gen[[c for c in gen.columns if c in cfe_sources]].sum(axis=1) / total * 100
@@ -69,14 +121,15 @@ def load_region(region: str, start: str | None = None, end: str | None = None) -
             f"{region}: the data covers {cfe.index[0]:%Y-%m-%d} to {cfe.index[-1]:%Y-%m-%d}, which is too short. "
             f"The last {TEST_MONTHS} months are the test period and the {VAL_MONTHS} months before are for validation, "
             f"so each region needs well over {TEST_MONTHS + VAL_MONTHS} months of data. "
-            "Choose a longer period with --start/--end, or download more data with `python src/data_collection.py electricity`.")
+            "Choose a longer period with --start/--end, download more data with `python src/data_collection.py electricity`, "
+            "or use the Hugging Face dataset with --data hf.")
     return cfe
 
 def find_regions(target_regions: Sequence[str] | None = None, weather: bool = False) -> list[str]:
-    """The regions with electricity data in DATA_DIR, or target_regions after checking they have it.
+    """The regions with electricity data in the data folder, or target_regions after checking they have it.
     weather=True also requires the GFS weather: a region without it stops the run if it was asked for,
     and is skipped otherwise."""
-    regions = sorted(region_folder.name for region_folder in GET_DATA_DIR().iterdir() if (region_folder / f"{region_folder.name}_lifecycle_emissions.csv").exists())
+    regions = regions_in(GET_DATA_DIR())
     if target_regions:
         missing = sorted(set(target_regions) - set(regions))
         if missing:
@@ -84,11 +137,11 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
         regions = sorted(target_regions)
     if not regions:
         raise SystemExit(f"No <REGION>/<REGION>_lifecycle_emissions.csv in {GET_DATA_DIR()}. "
-                         "Download the data with `python src/data_collection.py electricity` first.")
+                         "Download the data with `python src/data_collection.py electricity` first, or use --data hf.")
     if weather:
         no_weather = [r for r in regions if not weather_path(r).exists()]
         if target_regions and no_weather:
-            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection.py weather` first.")
+            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection.py weather` first, or use --data hf.")
         if no_weather:
             print(f"skipped, no weather data: {', '.join(no_weather)}")
         regions = [r for r in regions if r not in no_weather]
@@ -98,7 +151,6 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
 
 
 # --- Train, validation and test periods -------------------------------------------------------
-
 def split_dates(index: pd.DatetimeIndex) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
     """(val_start, test_start, test_end) of a series. The test period is its last TEST_MONTHS months,
     validation the VAL_MONTHS months before that, and training everything earlier. Test forecasts
@@ -110,7 +162,6 @@ def split_dates(index: pd.DatetimeIndex) -> tuple[pd.Timestamp, pd.Timestamp, pd
 
 
 # --- Forecast windows -------------------------------------------------------------------------
-
 def make_windows(cfe: pd.Series, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
                  start_hour: int | None = START_HOUR) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
     """One row per forecast: its start time, the HISTORY_HOURS hours before it (history) and the HORIZON_HOURS hours to
@@ -173,7 +224,7 @@ class Weather(NamedTuple):
     missing_runs: list[str]     # days whose run was a copy of the previous one
 
 def weather_path(region: str) -> Path:
-    return GET_DATA_DIR() / region / "weather_data" / f"{region}_aggregated_weather_data.csv"
+    return weather_file(GET_DATA_DIR(), region)
 
 def three_hour_values(block: np.ndarray, kind: str) -> np.ndarray:
     """block: (run, lead) of a variable given over the buckets 0-3, 0-6, 6-9, 6-12, ... h, where rows
@@ -238,6 +289,19 @@ def past_weather(weather: Weather, starts: pd.DatetimeIndex, hours: int) -> np.n
     start_hour = ((starts - weather.first_run) // pd.Timedelta(hours=1)).to_numpy()
     return take(own_run, start_hour[:, None] + np.arange(-hours, 0))
 
+def share_without_weather(weather: Weather, starts: pd.DatetimeIndex) -> float:
+    """Share (%) of the forecast hours with no weather forecast."""
+    return float(np.isnan(forecast_weather(weather, starts)[..., 0]).mean() * 100)
+
+def weather_anomalies(weather: Weather, starts: pd.DatetimeIndex) -> np.ndarray:
+    """(forecast, hour ahead, variable): forecast_weather minus the variable's mean at the same hour of day over the
+    7 days of history (past_weather); NaN where missing."""
+    past = past_weather(weather, starts, HISTORY_HOURS)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)                         # all 7 days missing -> NaN
+        profile = np.nanmean(past.reshape(len(starts), HISTORY_DAYS, 24, -1), axis=1)     # 7-day mean by hour of day
+    return forecast_weather(weather, starts) - profile[:, np.arange(HORIZON_HOURS) % 24]
+
 
 # --- Local time -------------------------------------------------------------------------------
 # Time zone of each region's clock, for the local times in tables and figures: the zones data_collection.py
@@ -251,6 +315,33 @@ REGION_TZ = {"CISO": "US/Pacific", "BPAT": "US/Pacific", "ERCO": "US/Central", "
 def to_local(region: str, times) -> pd.DatetimeIndex:
     """UTC times, tz-naive as in the data, on the region's clock (UTC for a region not in REGION_TZ)."""
     return pd.DatetimeIndex(times).tz_localize("UTC").tz_convert(REGION_TZ.get(region, "UTC"))
+
+
+# --- What a baseline is given and returns -----------------------------------------------------
+# main.py calls one function per baseline for each region, predict or predict_weather of a cfe_7day_*.py: it takes
+# RegionInputs and returns a Prediction.
+
+class RegionInputs(NamedTuple):
+    region: str
+    cfe: pd.Series              # the whole hourly series; a model may train only on what is before the test period
+    weather: Weather | None     # None for the baselines without weather
+    starts: pd.DatetimeIndex    # the test windows, from make_windows
+    history: np.ndarray
+    actual: np.ndarray          # for scoring only
+
+class Prediction(NamedTuple):
+    forecasts: dict[str, np.ndarray]            # model -> (forecast, hour ahead)
+    quantiles: dict[str, np.ndarray] = {}       # model -> (forecast, hour ahead, quantile), for the models that have them
+    note: str = ""                              # for the progress line, e.g. the number of trees
+    details: pd.DataFrame | None = None         # a table describing the fitted model, e.g. its feature importance
+
+class Run(NamedTuple):
+    """The test forecasts of one region: the naive ones, the baseline's and the saved ones it is compared with."""
+    starts: pd.DatetimeIndex
+    history: np.ndarray
+    actual: np.ndarray
+    forecasts: dict[str, np.ndarray]
+    quantiles: dict[str, np.ndarray]
 
 
 # --- Scores -----------------------------------------------------------------------------------
@@ -277,6 +368,15 @@ def score_quantiles(actual: np.ndarray, quantiles: np.ndarray) -> pd.DataFrame:
     rows[f"{INTERVAL}% coverage (%)"] = per_day(((a >= lo) & (a <= hi)) * 100.0)
     rows[f"{INTERVAL}% width"] = per_day(hi - lo)
     return pd.DataFrame(rows, index=DAY_LABELS).T
+
+def score_runs(runs: dict[str, Run], models: list[str]) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """Point scores of each model, and quantile scores of each model with quantiles (None if there is none), both
+    by (region, model, metric)."""
+    point = {r: pd.concat({m: score(run.actual, run.forecasts[m]) for m in models}, names=["model", "metric"])
+             for r, run in runs.items()}
+    quantile = {r: pd.concat({m: score_quantiles(run.actual, q) for m, q in run.quantiles.items()}, names=["model", "metric"])
+                for r, run in runs.items() if run.quantiles}
+    return pd.concat(point, names=["region"]), pd.concat(quantile, names=["region"]) if quantile else None
 
 def quantile_summary(all_q: pd.DataFrame) -> pd.DataFrame:
     """all_q: score_quantiles by (region, model, metric). One row per region and their mean: for each model,
@@ -330,27 +430,7 @@ def summary_table(all_mae: pd.DataFrame, models: list[str], learned: list[str], 
     return summary
 
 
-# --- Command line and output ------------------------------------------------------------------
-
-def settings_parser(description: str, regions: str = "every region in the data folder") -> argparse.ArgumentParser:
-    """The options of every script: --regions, --start, --end and --save-forecasts. regions: the default
-    of --regions, for the help. A script adds its own options, then calls parse_settings."""
-    def date(text):
-        pd.Timestamp(text) # fails on anything that is not a date
-        return text
-    p = argparse.ArgumentParser(description=description)
-    p.add_argument("--regions", nargs="+", metavar="REGION", help=f"regions to score (default: {regions})")
-    p.add_argument("--start", type=date, metavar="DATE", help="first day of electricity data to use, e.g. 2023-01-01 (default: the first day available)")
-    p.add_argument("--end", type=date, metavar="DATE", help="last day of electricity data to use, included (default: the last day available)")
-    p.add_argument("--save-forecasts", action="store_true", help="save every forecast to forecasts/<REGION>_forecasts.csv in the results folder")
-    return p
-
-def parse_settings(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
-    s = parser.parse_args(argv)
-    if s.start and s.end and pd.Timestamp(s.start) > pd.Timestamp(s.end):
-        parser.error("--start must not be after --end")
-    return s
-
+# --- Output -----------------------------------------------------------------------------------
 def show(title: str, table: pd.DataFrame, decimals: int = 2):
     print(f"\n{title}\n{table.round(decimals).to_string()}")
 
@@ -386,13 +466,13 @@ def forecast_table(starts: pd.DatetimeIndex, actual: np.ndarray, forecasts: dict
                 table[quantile_column(model, alpha)] = q[..., j].ravel()
     return table
 
-def load_saved_forecasts(script: str, region: str, starts: pd.DatetimeIndex,
+def load_saved_forecasts(baseline: str, region: str, starts: pd.DatetimeIndex,
                          actual: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """The test forecasts that `python src/<script>.py --save-forecasts` saved for the region (a forecast_table in
-    RESULTS_DIR/<script>/forecasts): every model's as (forecast, hour ahead), and, for the models saved with all
+    """The test forecasts that `python src/main.py <baseline> --save-forecasts` saved for the region (a forecast_table
+    in results_dir(baseline)/forecasts): every model's as (forecast, hour ahead), and, for the models saved with all
     their quantiles, those as (forecast, hour ahead, quantile). Nothing when the file is missing. Stops when the
     file is for other test windows than starts and actual (another --start or --end, or other data)."""
-    path = RESULTS_DIR / script / "forecasts" / f"{region}_forecasts.csv"
+    path = results_dir(baseline) / "forecasts" / f"{region}_forecasts.csv"
     if not path.exists():
         return {}, {}
     table = pd.read_csv(path, parse_dates=["forecast start"])
@@ -402,7 +482,7 @@ def load_saved_forecasts(script: str, region: str, starts: pd.DatetimeIndex,
             and np.allclose(table["actual"].to_numpy().reshape(n, HORIZON_HOURS), actual, atol=1e-3, equal_nan=True))
     if not same:
         raise SystemExit(f"{shown_path(path)} is for other test windows than these. Run "
-                         f"`python src/{script}.py --save-forecasts` again with the same data, --start and --end.")
+                         f"`python src/main.py {baseline} --save-forecasts` again with the same data, --start and --end.")
     column = lambda c: table[c].to_numpy().reshape(n, HORIZON_HOURS)
     suffixes = tuple(quantile_column("", alpha) for alpha in QUANTILES if alpha != 0.5)      # " q0.1", " q0.9"
     forecasts = {c: column(c) for c in table.columns if c not in TABLE_KEYS and not c.endswith(suffixes)}
