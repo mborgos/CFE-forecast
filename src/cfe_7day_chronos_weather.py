@@ -127,7 +127,7 @@ def main(argv=None):
         weather = utils.load_weather(region)
         if weather.missing_runs:
             print(f"    GFS run missing from the download, treated as missing: {', '.join(weather.missing_runs)}")
-        val_start, test_start, test_end = utils.split_dates(cfe)
+        val_start, test_start, test_end = utils.split_dates(cfe.index)
         starts, history, actual = utils.make_windows(cfe)
         val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
 
