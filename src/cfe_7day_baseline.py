@@ -1,32 +1,27 @@
-import time
+"""7-day %CFE forecasts with XGBoost and LightGBM on lags of the series, and with XGBoost on lags plus GFS weather.
 
+    python src/main.py baseline     XGBoost, LightGBM and LightGBM quantile, on lags only
+    python src/main.py weather      XGBoost without and with the weather
+
+XGBoost + weather is the lag-only XGBoost with 11 more inputs built from the GFS forecasts that `data_collection.py weather` writes.
+
+The hyperparameters are in configs/xgboost.json and configs/lightgbm.json, the settings shared by every baseline
+(forecast horizon, test and validation months, quantiles) at the top of utils.py.
+"""
 from collections.abc import Callable
+from typing import Any, cast
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
-import lightgbm as lgb
 import xgboost as xgb
-from dataclasses import dataclass
-
-from typing import Any, cast
-
-import plots
 import utils
-from utils import DAY_LABELS, HORIZON_DAYS, HISTORY_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, SPECIAL_REGION, show
+from utils import (HISTORY_DAYS, HORIZON_DAYS, HORIZON_HOURS, LGB, LGB_Q, QUANTILES, WEATHER_COLUMNS, XGB, XGB_WX, Prediction,
+                   RegionInputs, Weather)
 
-# The settings shared by every script (forecast horizon, test and validation months, quantiles,
-# SPECIAL_REGION) are at the top of utils.py.
-
-XGB_PARAMS: dict[str, Any] = dict(learning_rate=0.05, max_depth=6, min_child_weight=20, subsample=0.8, colsample_bytree=0.8,
-                  tree_method="hist", random_state=0, n_jobs=-1)
-LGB_PARAMS: dict[str, Any] = dict(learning_rate=0.05, num_leaves=63, max_depth=6, min_child_samples=20, subsample=0.8, subsample_freq=1,
-                  colsample_bytree=0.8, random_state=0, n_jobs=-1, verbose=-1)      # matched to XGB_PARAMS
-MAX_TREES, PATIENCE = 3000, 50      # early stopping
-
-OUT_DIR = utils.RESULTS_DIR / "cfe_7day_baseline"
-
-LEARNED = ["XGBoost", "LightGBM", "LightGBM quantile"]          # the models compared with the best naive baseline
-CLI_NAMES = {m.lower().replace(" ", "-"): m for m in LEARNED}   # --models names: xgboost, lightgbm, lightgbm-quantile
-
+XGB_CONFIG, LGB_CONFIG = utils.load_config("xgboost"), utils.load_config("lightgbm")
+XGB_PARAMS: dict[str, Any] = XGB_CONFIG["params"]
+LGB_PARAMS: dict[str, Any] = LGB_CONFIG["params"]
+LEARNED = [XGB, LGB, LGB_Q]
 
 # --- XGBoost on lags --------------------------------------------------------------------------
 # - What it predicts: the correction to the 7-day mean, y(t) - 7-day mean. The forecast is the 7-day
@@ -85,7 +80,7 @@ FeatureFn = Callable[[pd.DatetimeIndex, np.ndarray], tuple[np.ndarray, list[str]
 
 
 def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> tuple[dict[str, xgb.XGBRegressor], list[str]]:
-    """features: the feature builder; cfe_7day_weather.py passes one that adds weather columns."""
+    """features: the feature builder; with_weather makes one that adds weather columns."""
     val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     starts, history, actual = utils.make_windows(cfe, cfe.index[0], test_start, start_hour=None)
     (X, feature_names), y = features(starts, history), (actual - utils.mean_7d(history)).ravel()
@@ -94,7 +89,7 @@ def fit_xgb(cfe: pd.Series, features: FeatureFn = make_features) -> tuple[dict[s
     models = {}
     for block in BLOCKS:
         rows = block_rows(block, len(starts))
-        stopper = xgb.XGBRegressor(n_estimators=MAX_TREES, early_stopping_rounds=PATIENCE, eval_metric="mae", **XGB_PARAMS)
+        stopper = xgb.XGBRegressor(n_estimators=XGB_CONFIG["max_trees"], early_stopping_rounds=XGB_CONFIG["patience"], eval_metric="mae", **XGB_PARAMS)
         stopper.fit(X[rows & train], y[rows & train], eval_set=[(X[rows & val], y[rows & val])], verbose=False)
         models[block] = xgb.XGBRegressor(n_estimators=stopper.best_iteration + 1, **XGB_PARAMS).fit(X[rows], y[rows])
     return models, feature_names
@@ -126,8 +121,9 @@ def fit_lgb(cfe: pd.Series, alpha: float | None = None) -> tuple[lgb.LGBMRegress
     val = np.repeat(starts >= val_start, HORIZON_HOURS)
     loss: dict[str, Any] = dict(objective="regression") if alpha is None else dict(objective="quantile", alpha=alpha)
     metric = "l1" if alpha is None else "quantile"
-    stopper = lgb.LGBMRegressor(n_estimators=MAX_TREES, **loss, **LGB_PARAMS)
-    stopper.fit(X[train], y[train], eval_X=(X[val],), eval_y=(y[val],), eval_metric=metric, callbacks=[lgb.early_stopping(PATIENCE, verbose=False)])
+    stopper = lgb.LGBMRegressor(n_estimators=LGB_CONFIG["max_trees"], **loss, **LGB_PARAMS)
+    stopper.fit(X[train], y[train], eval_X=(X[val],), eval_y=(y[val],), eval_metric=metric,
+                callbacks=[lgb.early_stopping(LGB_CONFIG["patience"], verbose=False)])
     return lgb.LGBMRegressor(n_estimators=max(stopper.best_iteration_, 1), **loss, **LGB_PARAMS).fit(X, y), feature_names
 
 def lgb_forecast(model: lgb.LGBMRegressor, starts: pd.DatetimeIndex, history: np.ndarray) -> np.ndarray:
@@ -145,108 +141,83 @@ def lgb_quantile_forecast(models_by_q: dict[float, lgb.LGBMRegressor], starts: p
     return np.sort(np.stack([lgb_forecast(m, starts, history) for m in models_by_q.values()], axis=-1), axis=-1)
 
 
-# --- Run: all regions, with tables and figures for SPECIAL_REGION -------------------------------------
+# --- Weather features for XGBoost -------------------------------------------------------------
+# The GFS runs come from utils.load_weather, which describes the files and repairs them.
+# - Which run a forecast uses (CarbonCast's convention): a forecast starting on day D uses the 00 UTC
+#   run of day D. That run is published about 4-5 hours after 00 UTC, so a forecast starting at
+#   00 UTC is given it slightly before it could be had in real time. A test forecast (00 UTC start)
+#   needs leads 0-167, exactly one run. A training forecast starting at hh UTC needs leads
+#   hh..hh+167: its last hh hours are past the end of the run, and their weather features are
+#   missing (NaN), which XGBoost handles natively.
+# - Weather features (11), appended to the 46 lag features, one row per (forecast, hour ahead):
+#     at the target hour (5)        forecast wind speed, temperature, dew point, solar radiation and
+#                                   precipitation for the target time
+#     against the last 7 days (5)   each of those minus its mean at the same hour of day over the 7 days
+#                                   of history. For the history, each day's own run at leads 0-23, the
+#                                   closest thing to observed weather in the files.
+#     forecast lead (1)             hours from the run (00 UTC of the start day) to the target time
 
-def parse_settings(argv=None):
-    """Command-line settings: which regions to score, which period of their data to use, and which learned models to run."""
-    p = utils.settings_parser("Naive, XGBoost and LightGBM baselines for forecasting hourly %CFE.")
-    p.add_argument("--models", nargs="+", choices=list(CLI_NAMES), metavar="MODEL", help=f"learned models to run, from: {', '.join(CLI_NAMES)} (default: all).")
-    s = utils.parse_settings(p, argv)
-    s.models = [m for m in LEARNED if s.models is None or m in {CLI_NAMES[c] for c in s.models}]
-    return s
+WEATHER_FEATURE_NAMES = list(WEATHER_COLUMNS) + [f"{v} against last 7 days" for v in WEATHER_COLUMNS] + ["forecast lead"]
+N_LAG_FEATURES = 46
 
-def run_models(cfe: pd.Series, starts: pd.DatetimeIndex, history: np.ndarray,
-               learned: list[str]) -> tuple[dict[str, np.ndarray], np.ndarray | None, list[str]]:
-    forecasts = {name: f(history) for name, f in NAIVE.items()}
-    quantiles, trees = None, []
-    if "XGBoost" in learned:
-        print ('running XGBoost model')
-        models, _ = fit_xgb(cfe)
-        forecasts["XGBoost"] = xgb_forecast(models, starts, history)
-        trees.append(f"XGBoost {[m.n_estimators for m in models.values()]}")
-    if "LightGBM" in learned:
-        print ('running LightGBM model')
-        model, _ = fit_lgb(cfe)
-        forecasts["LightGBM"] = lgb_forecast(model, starts, history)
-        trees.append(f"LightGBM {model.n_estimators}")
-    if "LightGBM quantile" in learned:
-        print ('running LightGBM quantile model')
-        models, _ = fit_lgb_quantiles(cfe)
-        quantiles = lgb_quantile_forecast(models, starts, history)
-        forecasts["LightGBM quantile"] = quantiles[..., QUANTILES.index(0.5)]
-        trees.append(f"LightGBM quantile {[m.n_estimators for m in models.values()]}")
-    return forecasts, quantiles, trees
+def weather_features(weather: Weather, starts: pd.DatetimeIndex) -> tuple[np.ndarray, list[str]]:
+    """(forecast * hour ahead, 11) weather features, rows in the order of make_features."""
+    at_target = utils.forecast_weather(weather, starts)                         # (n, HORIZON_HOURS, variable)
+    against_week = utils.weather_anomalies(weather, starts)                     # (n, HORIZON_HOURS, variable)
+    lead = utils.forecast_leads(starts)                                         # (n, HORIZON_HOURS)
+    features = np.concatenate([at_target, against_week, lead[..., None].astype(np.float32)], axis=2)
+    return features.reshape(len(starts) * HORIZON_HOURS, len(WEATHER_FEATURE_NAMES)).astype(np.float32), WEATHER_FEATURE_NAMES
 
-def report(scores: dict[str, pd.DataFrame], q_scores: dict[str, pd.DataFrame], mean_cfe: dict[str, float], learned: list[str]):
-    models = list(NAIVE) + learned
-    all_scores = pd.concat(scores, names=["region"])
-    all_mae = all_scores.xs("MAE", level="metric")
-    assert type(all_mae) is pd.DataFrame
-    best_naive = utils.best_naive(all_mae)
-    all_q = pd.concat(q_scores, names=["region", "metric"]) if q_scores else None
+def with_weather(weather: Weather) -> FeatureFn:
+    """The feature builder for fit_xgb and xgb_forecast: the 46 lag features, then the weather."""
+    def new_make_features(starts: pd.DatetimeIndex, history: np.ndarray):
+        classic_fts, classic_ft_names = make_features(starts, history)
+        weather_fts, weather_ft_names = weather_features(weather, starts)
+        return np.hstack([classic_fts, weather_fts]), classic_ft_names + weather_ft_names
+    return new_make_features
 
-    # Special region
-    if SPECIAL_REGION in scores:
-        by_metric = pd.MultiIndex.from_product([["MAE", "RMSE", "bias"], models], names=["metric", "model"])
-        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", cast(pd.DataFrame, all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric)))
-        against = {"best naive, MAE (pp)": best_naive.loc[SPECIAL_REGION]}
-        for name in learned:
-            mae = cast(pd.DataFrame, all_mae.loc[(SPECIAL_REGION, name)])
-            against[f"{name}, MAE (pp)"] = mae
-            against[f"{name} against best naive (%)"] = (mae / best_naive.loc[SPECIAL_REGION] - 1) * 100
-        show(f"{SPECIAL_REGION}: learned models against the best naive baseline", pd.DataFrame(against).T)
-        if all_q is not None:
-            show(f"{SPECIAL_REGION}: LightGBM quantile, pinball loss (pp) and interval", cast(pd.DataFrame, all_q.loc[SPECIAL_REGION]))
+def weather_importance(models) -> pd.DataFrame:
+    """Share of the total gain (%) of each weather feature and of the lag features together, per model."""
+    table = {}
+    for block, model in models.items():
+        gain = model.get_booster().get_score(importance_type="total_gain")
+        gain = np.array([gain.get(f"f{i}", 0.0) for i in range(N_LAG_FEATURES + len(WEATHER_FEATURE_NAMES))])
+        share = gain / gain.sum() * 100
+        table[block] = pd.Series(np.r_[share[:N_LAG_FEATURES].sum(), share[N_LAG_FEATURES:]],
+                                 index=[f"{N_LAG_FEATURES} lag and calendar features"] + WEATHER_FEATURE_NAMES)
+    return pd.DataFrame(table)
 
-    # All regions
-    summary = utils.summary_table(all_mae, models, learned, mean_cfe)
-    show("All regions: MAE over the 7-day window (pp)", summary)
-    for name in learned:
-        show(f"All regions: {name} against best naive by forecast day (%)",
-             (all_mae.xs(name, level="model") / best_naive - 1) * 100, decimals=1)
-    show("All regions: MAE by forecast day (pp)", all_mae)
-    if all_q is not None:
-        show("All regions: LightGBM quantile over the 7-day window", all_q["all"].unstack("metric"))
 
-    print()
-    plots.save_figure(plots.plot_regions(summary, models), OUT_DIR / "all_regions_mae.png")
-    utils.save_table(all_scores.round(4), OUT_DIR / "scores_by_day.csv")
-    if all_q is not None:
-        utils.save_table(all_q.round(4), OUT_DIR / "quantile_scores_by_day.csv")
+# --- Forecasts of one region ------------------------------------------------------------------
+def predict(inputs: RegionInputs, models: list[str] = LEARNED) -> Prediction:
+    """Fit the chosen models on the region and forecast its test windows."""
+    cfe, starts, history = inputs.cfe, inputs.starts, inputs.history
+    forecasts, quantiles, trees = {}, {}, []
+    if XGB in models:
+        xgb_models, _ = fit_xgb(cfe)
+        forecasts[XGB] = xgb_forecast(xgb_models, starts, history)
+        trees.append(f"{XGB} {[m.n_estimators for m in xgb_models.values()]}")
+    if LGB in models:
+        lgb_model, _ = fit_lgb(cfe)
+        forecasts[LGB] = lgb_forecast(lgb_model, starts, history)
+        trees.append(f"{LGB} {lgb_model.n_estimators}")
+    if LGB_Q in models:
+        lgb_models, _ = fit_lgb_quantiles(cfe)
+        quantiles[LGB_Q] = lgb_quantile_forecast(lgb_models, starts, history)
+        forecasts[LGB_Q] = quantiles[LGB_Q][..., QUANTILES.index(0.5)]
+        trees.append(f"{LGB_Q} {[m.n_estimators for m in lgb_models.values()]}")
+    return Prediction(forecasts, quantiles, note=f"trees {', '.join(trees)}")
 
-def main(argv=None):
-    settings = parse_settings(argv)
-    print (f'{settings=}')
-    regions = utils.find_regions(settings.regions)
-    plots.setup()
-    if settings.save_forecasts:
-        (OUT_DIR / "forecasts").mkdir(parents=True, exist_ok=True)
-
-    scores, q_scores, mean_cfe = {}, {}, {}
-    for region in regions:
-        print (f'doing region {region}')
-        t0 = time.time()
-        cfe = utils.load_region(region, settings.start, settings.end)
-        print ('splitting dates')
-        _, test_start, test_end = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
-        print ('making windows')
-        starts, history, actual = utils.make_windows(cfe)
-        print (f'running models {settings.models}')
-        forecasts, quantiles, trees = run_models(cfe, starts, history, settings.models)
-        scores[region] = pd.concat({name: utils.score(actual, forecast) for name, forecast in forecasts.items()}, names=["model", "metric"])
-        if quantiles is not None:
-            q_scores[region] = utils.score_quantiles(actual, quantiles)
-        mean_cfe[region] = actual.mean()
-        if settings.save_forecasts:
-            saved_quantiles = {"LightGBM quantile": quantiles} if quantiles is not None else None
-            utils.forecast_table(starts, actual, forecasts, saved_quantiles).to_csv(OUT_DIR / "forecasts" / f"{region}_forecasts.csv", index=False, float_format="%.3f")
-        print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
-              + (f"trees {', '.join(trees)}, " if trees else "") + f"{time.time() - t0:.0f}s")
-        if region == SPECIAL_REGION:
-            plots.save_figure(plots.plot_example(region, starts, history, actual, forecasts, band=quantiles), OUT_DIR / f"{region}_example_forecast.png")
-            plots.save_figure(plots.plot_error_by_hour(region, actual, forecasts, starts), OUT_DIR / f"{region}_error_by_hour.png")
-
-    report(scores, q_scores, mean_cfe, settings.models)
-
-if __name__ == "__main__":
-    main()
+def predict_weather(inputs: RegionInputs) -> Prediction:
+    """Fit XGBoost without and with the weather on the region and forecast its test windows. The details are the
+    weather model's feature importance."""
+    assert inputs.weather is not None
+    cfe, starts, history = inputs.cfe, inputs.starts, inputs.history
+    features = with_weather(inputs.weather)
+    lag_models, _ = fit_xgb(cfe)
+    weather_models, _ = fit_xgb(cfe, features)
+    forecasts = {XGB: xgb_forecast(lag_models, starts, history),
+                 XGB_WX: xgb_forecast(weather_models, starts, history, features)}
+    trees = ", ".join(f"{name} {[m.n_estimators for m in models.values()]}"
+                      for name, models in ((XGB, lag_models), (XGB_WX, weather_models)))
+    return Prediction(forecasts, note=f"trees {trees}", details=weather_importance(weather_models))

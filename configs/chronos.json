@@ -1,0 +1,8 @@
+{
+  "models": {
+    "Chronos-2": "amazon/chronos-2",
+    "Chronos-2 small": "autogluon/chronos-2-small"
+  },
+  "context_hours": null,
+  "batch_size": 64
+}

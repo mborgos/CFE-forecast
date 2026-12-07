@@ -9,12 +9,12 @@ cfgrib==0.9.15.1
 eccodes==2.50.1
 entsoe-py==1.0.0
 openelectricity==0.12.0
-# src/cfe_7day_baseline.py, src/cfe_7day_weather.py
+# src/cfe_7day_baseline.py
 xgboost==3.2.0
 lightgbm==4.7.0
 scikit-learn==1.9.1
 matplotlib==3.11.2
-# src/cfe_7day_chronos.py, src/cfe_7day_chronos_weather.py
+# src/cfe_7day_chronos.py
 chronos-forecasting==2.3.2
 torch==2.15.0
 # notebooks/data_analysis.ipynb

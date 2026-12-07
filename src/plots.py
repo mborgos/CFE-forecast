@@ -1,14 +1,12 @@
-"""Figures shared by the 7-day %CFE forecast scripts: one style and one fixed colour per model, and the
-charts of one forecast, of the error by hour ahead and by hour of day, and of every region."""
 from pathlib import Path
-
+from typing import NamedTuple
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-
 import utils
-from utils import HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, INTERVAL, REGION_TZ, START_HOUR
+from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_WX, HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS, INTERVAL, LGB_Q,
+                   REGION_TZ, SPECIAL_REGION, START_HOUR, XGB, Run)
 
 
 COLORS = {"last day": "#2a78d6", "7-day mean": "#eb6834", "XGBoost": "#1baf7a",
@@ -16,9 +14,9 @@ COLORS = {"last day": "#2a78d6", "7-day mean": "#eb6834", "XGBoost": "#1baf7a",
           "XGBoost + weather": "#6a4ce2",
           "Chronos-2": "#7a6000", "Chronos-2 (7 days)": "#7a6000", "Chronos-2 small": "#881177",
           "Chronos-2 + weather": "#005588"}
-# One fixed colour per model, in every chart. A model's calibrated intervals (cfe_7day_chronos_weather.py) are drawn
+# One fixed colour per model, in every chart. A model's calibrated intervals (chronos_weather) are drawn
 # in the model's colour.
-COLORS |= {f"{m} (calibrated)": COLORS[m] for m in ("Chronos-2", "Chronos-2 + weather")}
+COLORS |= {m + CALIBRATED: COLORS[m] for m in (CHRONOS, CHRONOS_WX)}
 LINESTYLES = {"Chronos-2 (7 days)": "--"}       # models drawn with a non-solid line: here the same model as Chronos-2, given less history
 INK, MUTED, AXIS, GRID, SURFACE = "#52514e", "#898781", "#c3c2b7", "#e1e0d9", "#fcfcfb"
 STYLE = {
@@ -45,7 +43,6 @@ def save_figure(fig, path: Path):
 
 
 # --- One region -------------------------------------------------------------------------------
-
 def plot_example(region: str, starts: pd.DatetimeIndex, history: np.ndarray, actual: np.ndarray,
                  forecasts: dict[str, np.ndarray], band: np.ndarray | None = None, band_name: str = "LightGBM quantile"):
     """band: optional (n, HORIZON_HOURS, len(QUANTILES)) quantile forecasts of the model band_name, drawn as its interval."""
@@ -148,7 +145,6 @@ def plot_error_by_hour_of_day(region: str, mae: pd.DataFrame, n_forecasts: int):
 
 
 # --- All regions ------------------------------------------------------------------------------
-
 def plot_regions(summary: pd.DataFrame, models: list[str]):
     """summary: utils.summary_table."""
     order = summary.sort_values("7-day mean").index # hardest region at the top
@@ -188,3 +184,46 @@ def plot_regions_by_hour_of_day(by_hour: dict[str, pd.DataFrame], models: list[s
     fig.supxlabel("hour of day of the target, local time", fontsize=10, color=INK)
     fig.supylabel("MAE (pp)", fontsize=10, color=INK)
     return fig
+
+
+# --- The figures of each baseline -------------------------------------------------------------
+class Figures(NamedTuple):
+    """Which models a baseline's figures leave out, to keep them readable. The error by hour ahead shows them all."""
+    example_without: tuple[str, ...] = ("last day",)        # the example forecast of SPECIAL_REGION
+    band: str | None = None                                 # the model whose interval the example forecast shows
+    regions_without: tuple[str, ...] = ("last day",)        # the error of every region
+    hours_without: tuple[str, ...] | None = ("last day",)   # the error by hour of day of every region; None: no such figure
+    every_region: bool = False                              # error charts of every region in by_region/, not only of SPECIAL_REGION
+
+FIGURES = {
+    "baseline": Figures(example_without=(), band=LGB_Q, regions_without=(), hours_without=None),
+    "weather": Figures(example_without=(), every_region=True),
+    "chronos": Figures(example_without=("last day", CHRONOS_7D), band=CHRONOS, regions_without=("last day", CHRONOS_7D),
+                       hours_without=None),
+    "chronos_weather": Figures(example_without=("last day", XGB), band=CHRONOS_WX + CALIBRATED,
+                               hours_without=("last day", "7-day mean", XGB, CHRONOS)),
+}
+
+def save_figures(baseline: str, runs: dict[str, Run], models: list[str], summary: pd.DataFrame,
+                 by_hour: dict[str, pd.DataFrame], out_dir: Path):
+    """Draw and save the figures of a baseline's run. models: the models scored, in order; summary: utils.summary_table;
+    by_hour: utils.error_by_hour_of_day of each region."""
+    setup()
+    figures = FIGURES[baseline]
+    for region, run in runs.items():
+        forecasts = {m: run.forecasts[m] for m in models}
+        if figures.every_region:
+            save_figure(plot_error_by_hour(region, run.actual, forecasts, run.starts), out_dir / "by_region" / f"{region}_error_by_hour.png")
+            save_figure(plot_error_by_hour_of_day(region, by_hour[region], len(run.starts)),
+                        out_dir / "by_region" / f"{region}_error_by_hour_of_day.png")
+        elif region == SPECIAL_REGION:
+            save_figure(plot_error_by_hour(region, run.actual, forecasts, run.starts), out_dir / f"{region}_error_by_hour.png")
+        if region == SPECIAL_REGION:
+            shown = {m: f for m, f in forecasts.items() if m not in figures.example_without}
+            band = run.quantiles.get(figures.band) if figures.band else None
+            save_figure(plot_example(region, run.starts, run.history, run.actual, shown, band=band, band_name=figures.band or ""),
+                        out_dir / f"{region}_example_forecast.png")
+    save_figure(plot_regions(summary, [m for m in models if m not in figures.regions_without]), out_dir / "all_regions_mae.png")
+    if figures.hours_without is not None:
+        save_figure(plot_regions_by_hour_of_day(by_hour, [m for m in models if m not in figures.hours_without]),
+                    out_dir / "all_regions_error_by_hour_of_day.png")

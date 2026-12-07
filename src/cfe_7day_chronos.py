@@ -1,48 +1,56 @@
-"""7-day %CFE forecasts with Chronos-2, a pretrained time-series model, used zero-shot.
+"""7-day %CFE forecasts with Chronos-2, a pretrained time-series model, used zero-shot, without and with GFS weather.
+
+    python src/main.py chronos              Chronos-2 and Chronos-2 small, from the %CFE series alone
+    python src/main.py chronos_weather      Chronos-2 without and with the weather as covariates
 
 Chronos-2 (https://github.com/amazon-science/chronos-forecasting), base (120M parameters) and small (28M),
-forecasts the test windows of cfe_7day_baseline.py from the %CFE series alone, with no training on this data.
-It is scored against the naive baselines and the learned baselines' saved test forecasts.
+forecasts the same test windows as the other baselines, with no training on this data. With the weather, it is also
+given the five GFS variables that XGBoost + weather uses, over the context and for the 168 hours ahead, and the
+intervals are also returned calibrated on the validation period.
 
 LightGBM and XGBoost are not imported (nor cfe_7day_baseline.py, which imports them): on macOS their OpenMP
-runtime clashes with torch's and crashes. Hence the saved forecasts: run `cfe_7day_baseline.py --save-forecasts` first.
-"""
-import time
-from typing import NamedTuple
+runtime clashes with torch's and crashes. main.py compares Chronos-2 with their saved forecasts instead.
 
+configs/chronos.json has the Hugging Face model of each size, the hours of history given to Chronos-2
+(context_hours; null = its maximum, 8192 h, ~341 days) and the series per forward pass (batch_size; each
+covariate counts as a series).
+"""
+from functools import cache
+import time
+from typing import cast
 import numpy as np
 import pandas as pd
 import torch
 from chronos import Chronos2Pipeline
-
-import plots
 import utils
-from utils import HISTORY_HOURS, HORIZON_HOURS, INTERVAL, NAIVE, QUANTILES, SPECIAL_REGION, show
+from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, HORIZON_HOURS, QUANTILES, WEATHER_COLUMNS, Prediction,
+                   RegionInputs, Weather)
 
-OUT_DIR = utils.RESULTS_DIR / "cfe_7day_chronos"
-BASELINE = "cfe_7day_baseline"      # script whose saved test forecasts are compared
-
-CHRONOS, SMALL, CHRONOS_7D = "Chronos-2", "Chronos-2 small", "Chronos-2 (7 days)"
-SIZES = {CHRONOS: "amazon/chronos-2", SMALL: "autogluon/chronos-2-small"}      # Hugging Face model of each size
-CONTEXT_HOURS = None                # hours of history given to Chronos-2; None = its maximum, 8192 h (~341 days)
-BATCH_SIZE = 64                     # series per forward pass; each covariate counts as a series
-CHRONOS_MODELS = [CHRONOS, SMALL, CHRONOS_7D]
-
+CONFIG = utils.load_config("chronos")
+SIZES: dict[str, str] = CONFIG["models"]
+CONTEXT_HOURS: int | None = CONFIG["context_hours"]
+BATCH_SIZE: int = CONFIG["batch_size"]
+VARIABLES = list(WEATHER_COLUMNS)       # wind speed, temperature, dew point, solar radiation, precipitation
 
 # --- Chronos-2 ----------------------------------------------------------------------------------
 # - A transformer pretrained on many real and synthetic time series. From the context (the series before
 #   the forecast start) it returns quantiles for all 168 hours ahead in one deterministic pass. Zero-shot:
 #   no training or tuning on this data.
-# - Inputs: %CFE only, no calendar or weather. Chronos-2 and Chronos-2 small see the last CONTEXT_HOURS
+# - Inputs: %CFE only, no calendar or weather (the weather is added below). Chronos-2 and Chronos-2 small see the last context_hours
 #   hours; Chronos-2 (7 days) is the base model given only the 168 hours the other models see, to show
 #   how much of its score comes from the longer history.
 # - Outputs: the QUANTILES, clipped to 0-100. The median is the point forecast, 0.1-0.9 the 80% interval.
 # - Leakage: Chronos-2 was released on 20 Oct 2025, so a test period after that date was not in its training data.
 
-def load_chronos(model: str) -> Chronos2Pipeline:
-    """The pipeline on CUDA, Apple's MPS or the CPU, whichever is available. Weights are downloaded once and cached."""
+@cache
+def load_chronos(name: str) -> tuple[Chronos2Pipeline, int]:
+    """The pipeline of a model in SIZES, on CUDA, Apple's MPS or the CPU, whichever is available, and the hours of
+    context to give it. Loaded once per run; the weights are downloaded once and cached."""
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-    return Chronos2Pipeline.from_pretrained(model, device_map=device)
+    pipeline = Chronos2Pipeline.from_pretrained(SIZES[name], device_map=device)
+    context_hours = CONTEXT_HOURS or pipeline.model_context_length
+    print(f"    loaded {name} ({SIZES[name]}) on {pipeline.model.device}, context {context_hours} h", flush=True)
+    return pipeline, context_hours
 
 def contexts(cfe: pd.Series, starts: pd.DatetimeIndex, hours: int) -> list[np.ndarray]:
     """The last `hours` hours of %CFE before each start (fewer near the start of the data)."""
@@ -51,7 +59,7 @@ def contexts(cfe: pd.Series, starts: pd.DatetimeIndex, hours: int) -> list[np.nd
 
 def chronos_forecast(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict], batch_size: int = BATCH_SIZE) -> np.ndarray:
     """Quantile forecasts as (forecast, hour ahead, quantile). context: one %CFE array per forecast, or one dict
-    per forecast with covariates (see cfe_7day_chronos_weather.py). Clipped to 0-100 and sorted so quantiles never cross."""
+    per forecast with covariates (see weather_inputs). Clipped to 0-100 and sorted so quantiles never cross."""
     q, _ = pipeline.predict_quantiles(context, prediction_length=HORIZON_HOURS, quantile_levels=QUANTILES, batch_size=batch_size)
     q = torch.stack(q)[:, 0].float().cpu().numpy()             # the single target variate: (forecast, hour ahead, quantile)
     return np.sort(np.clip(q, 0, 100), axis=-1)
@@ -71,144 +79,72 @@ def chronos_forecast_progress(pipeline: Chronos2Pipeline, context: list[np.ndarr
     return np.concatenate(out)
 
 
-# --- Run ----------------------------------------------------------------------------------------
+# --- Weather as Chronos-2 covariates ------------------------------------------------------------
+# The weather of XGBoost + weather in cfe_7day_baseline.py (same variables, repairs and GFS run per forecast), given as:
+#   past covariates     over the context hours, from each day's own run at leads 0-23 (near-observed weather)
+#   future covariates   over the 168 hours ahead, from the 00 UTC run of the start day
+# Missing weather is NaN, which Chronos-2 treats as missing. It is not told how %CFE depends on the weather:
+# it infers that from the context, where it sees both.
 
-class Run(NamedTuple):
-    starts: pd.DatetimeIndex
-    history: np.ndarray
-    actual: np.ndarray
-    forecasts: dict[str, np.ndarray]    # model -> (forecast, hour ahead)
-    quantiles: dict[str, np.ndarray]    # model -> (forecast, hour ahead, quantile)
+def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.ndarray]) -> list[dict]:
+    """One Chronos-2 input per forecast: the %CFE context as target, the weather over the same hours as past
+    covariates, and the forecast for the 168 hours ahead as future covariates."""
+    hours = max(len(target) for target in context)
+    past = utils.past_weather(weather, starts, hours)              # (forecast, hour, variable)
+    future = utils.forecast_weather(weather, starts)               # (forecast, hour ahead, variable)
+    return [{"target": target,
+             "past_covariates": {v: past[i, hours - len(target):, j] for j, v in enumerate(VARIABLES)},
+             "future_covariates": {v: future[i, :, j] for j, v in enumerate(VARIABLES)}}
+            for i, target in enumerate(context)]
 
-def scores(runs: dict[str, Run], models: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Point scores of each model, and quantile scores of each model with quantiles, both by (region, model, metric)."""
-    point = {r: pd.concat({m: utils.score(run.actual, run.forecasts[m]) for m in models}, names=["model", "metric"])
-             for r, run in runs.items()}
-    quantile = {r: pd.concat({m: utils.score_quantiles(run.actual, q) for m, q in run.quantiles.items()}, names=["model", "metric"])
-                for r, run in runs.items()}
-    return pd.concat(point, names=["region"]), pd.concat(quantile, names=["region"])
+def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int,
+                      period: str = "test") -> dict[str, np.ndarray]:
+    """Chronos-2 forecasts without and with the weather: {model: (forecast, hour ahead, quantile)}."""
+    # With the weather a forecast is 6 series, so a batch holds ~10 forecasts: as fast on an M4, far less memory
+    context = contexts(cfe, starts, context_hours)
+    without = chronos_forecast_progress(pipeline, context, f"{period:10} {CHRONOS}")
+    print(f"    {period:10} preparing weather covariates...", flush=True)
+    inputs = weather_inputs(weather, starts, context)
+    return {CHRONOS: without, CHRONOS_WX: chronos_forecast_progress(pipeline, inputs, f"{period:10} {CHRONOS_WX}")}
 
-def report(runs: dict[str, Run], learned: list[str]):
-    baselines = list(NAIVE) + learned
-    models = baselines + CHRONOS_MODELS
-    all_scores, all_q = scores(runs, models)
-    all_mae = all_scores.xs("MAE", level="metric")                     # (region, model) x forecast day
-    regions = list(runs)
-    summary = utils.summary_table(all_mae, models, [], {r: run.actual.mean() for r, run in runs.items()})
 
-    # Each Chronos model is compared, per region and forecast day, with the best naive model of each day, each
-    # learned model, and the region's best baseline over the whole window. That last one is picked on the test
-    # scores, which favours the baselines.
-    best_name = summary[baselines].idxmin(axis=1)
-    comparators = {"best naive": utils.best_naive(all_mae)} | {m: all_mae.xs(m, level="model") for m in learned}
-    comparators["best baseline"] = pd.DataFrame({r: all_mae.loc[(r, best_name[r])] for r in regions}).T
-    change = {(c, name): (all_mae.xs(c, level="model") / other - 1) * 100              # %, negative: Chronos is better
-              for c in CHRONOS_MODELS for name, other in comparators.items()}
+# --- Calibrated intervals -----------------------------------------------------------------------
+# - Why: the past covariates are near-observed weather, the future ones forecasts up to 7 days ahead.
+#   Chronos-2 trusts both equally, so with the weather its intervals get too narrow as the lead grows.
+# - How: both Chronos models also forecast the validation period (the VAL_MONTHS before the test period).
+#   utils.calibrate_quantiles then shifts the 0.1 and 0.9 quantiles of each forecast day until 10% and 90%
+#   of the validation actuals fall below them. The median, the point forecast, is unchanged.
+# - Caveats: validation and test months are different seasons. Part of the validation period predates
+#   Chronos-2's release; if it was in the training data, the calibrated intervals are too narrow.
 
-    if SPECIAL_REGION in runs:
-        by_metric = pd.MultiIndex.from_product([["MAE", "RMSE", "bias"], models], names=["metric", "model"])
-        show(f"{SPECIAL_REGION}: scores by forecast day (pp)", all_scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric))
-        table = pd.DataFrame({key: c.loc[SPECIAL_REGION] for key, c in change.items() if key[1] != "best baseline"}).T
-        show(f"{SPECIAL_REGION}: each Chronos model against each baseline, MAE by forecast day (%, negative: Chronos is better)",
-             table.rename_axis(["model", "against"]), decimals=1)
-        show(f"{SPECIAL_REGION}: quantile forecasts, pinball loss (pp) and interval", all_q.loc[SPECIAL_REGION])
 
-    summary["best baseline"] = best_name
-    show("All regions: MAE over the 7-day window (pp)", summary)
+# --- Forecasts of one region --------------------------------------------------------------------
+def predict(inputs: RegionInputs) -> Prediction:
+    """The test windows forecast by Chronos-2, Chronos-2 small and Chronos-2 given only the 7 days of history."""
+    quantiles, short = {}, []
+    for name in (CHRONOS, CHRONOS_SMALL):
+        pipeline, context_hours = load_chronos(name)
+        context = contexts(inputs.cfe, inputs.starts, context_hours)
+        quantiles[name] = chronos_forecast_progress(pipeline, context, name)
+        shortest = min(len(c) for c in context)
+        if shortest < context_hours:
+            short.append(f"{name} context only {shortest} h for the first forecast")
+    quantiles[CHRONOS_7D] = chronos_forecast_progress(load_chronos(CHRONOS)[0], list(inputs.history.astype(np.float32)), CHRONOS_7D)
+    forecasts = {name: q[..., QUANTILES.index(0.5)] for name, q in quantiles.items()}
+    return Prediction(forecasts, quantiles, note=", ".join(short))
 
-    window = pd.DataFrame({(name, c): change[(c, name)]["all"] for name in ("best naive", "best baseline") for c in CHRONOS_MODELS})
-    window.loc["mean over regions"] = window.mean()
-    window.loc["median over regions"] = window.iloc[:-1].median()
-    show("All regions: Chronos against the best naive and the best baseline of each region, MAE over the 7-day window "
-         "(%, negative: Chronos is better)", window, decimals=1)
-
-    overall = pd.DataFrame({key: c["all"] for key, c in change.items()})
-    mean, wins = overall.mean().unstack(), (overall < 0).sum().unstack()
-    show(f"All regions: each Chronos model against each baseline, MAE over the 7-day window, mean over regions (%) "
-         f"[regions where Chronos is better, of {len(regions)}]",
-         pd.DataFrame({n: [f"{mean.loc[c, n]:+.1f} [{wins.loc[c, n]}]" for c in CHRONOS_MODELS] for n in comparators}, index=CHRONOS_MODELS))
-    by_day = pd.DataFrame({c: change[(c, "best baseline")].mean() for c in CHRONOS_MODELS}).T
-    show("All regions: each Chronos model against the best baseline of each region, MAE by forecast day, mean over regions (%)",
-         by_day, decimals=1)
-    show(f"All regions: quantile forecasts over the 7-day window (target coverage {INTERVAL}%)", utils.quantile_summary(all_q))
-
-    print()
-    plots.save_figure(plots.plot_regions(summary, list(NAIVE)[1:] + learned + [CHRONOS, SMALL]), OUT_DIR / "all_regions_mae.png")
-    utils.save_table(all_scores.round(4), OUT_DIR / "scores_by_day.csv")
-    utils.save_table(all_q.round(4), OUT_DIR / "quantile_scores_by_day.csv")
-
-def main(argv=None):
-    settings = utils.parse_settings(utils.settings_parser(
-        "Chronos-2, zero-shot on the %CFE series, against the naive, XGBoost and LightGBM baselines."), argv)
-    regions = utils.find_regions(settings.regions)
-    plots.setup()
-    if settings.save_forecasts:
-        (OUT_DIR / "forecasts").mkdir(parents=True, exist_ok=True)
-    pipelines = {name: load_chronos(model) for name, model in SIZES.items()}
-    context_hours = {name: CONTEXT_HOURS or p.model_context_length for name, p in pipelines.items()}
-    print(", ".join(f"{name} ({SIZES[name]}) on {p.model.device}, context {context_hours[name]} h" for name, p in pipelines.items())
-          + f"; {CHRONOS_7D}: {SIZES[CHRONOS]}, context {HISTORY_HOURS} h")
-
-    print(f"{len(regions)} regions: {', '.join(regions)}\n", flush=True)
-    runs, t_start = {}, time.time()
-    for k, region in enumerate(regions, 1):
-        t0 = time.time()
-        print(f"[{k}/{len(regions)}] {region}: loading %CFE...", flush=True)
-        cfe = utils.load_region(region, settings.start, settings.end)
-        _, test_start, test_end = utils.split_dates(cfe.index)
-        starts, history, actual = utils.make_windows(cfe)
-
-        # Checked before the slow Chronos step, so a missing file shows up straight away
-        saved, saved_quantiles = utils.load_saved_forecasts(BASELINE, region, starts, actual)
-        learned = [m for m in saved if m not in NAIVE]          # the naive ones are recomputed below
-        print(f"    saved baseline forecasts: {', '.join(learned) if learned else 'NONE'}"
-              + ("" if learned else f"  <-- run `python src/{BASELINE}.py --save-forecasts` first"), flush=True)
-        print(f"    {len(starts)} test forecasts", flush=True)
-
-        forecasts = {name: f(history) for name, f in NAIVE.items()}
-        quantiles, shortest = {}, {}
-        for name, pipeline in pipelines.items():
-            context = contexts(cfe, starts, context_hours[name])
-            quantiles[name] = chronos_forecast_progress(pipeline, context, name)
-            shortest[name] = min(len(c) for c in context)
-        quantiles[CHRONOS_7D] = chronos_forecast_progress(pipelines[CHRONOS], list(history.astype(np.float32)), CHRONOS_7D)
-        for name in CHRONOS_MODELS:
-            forecasts[name] = quantiles[name][..., QUANTILES.index(0.5)]
-        forecasts |= {m: saved[m] for m in learned}
-        quantiles |= saved_quantiles
-        runs[region] = Run(starts, history, actual, forecasts, quantiles)
-        short = [f"{name} context only {n} h for the first forecast" for name, n in shortest.items() if n < context_hours[name]]
-        elapsed = time.time() - t_start
-        eta = elapsed / k * (len(regions) - k)
-        print(f"    done: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, "
-              + "".join(f"{s}, " for s in short)
-              + f"{time.time() - t0:.0f}s | total {elapsed / 60:.1f} min, ~{eta / 60:.1f} min left\n", flush=True)
-
-    # Compare a learned baseline only if every region has its saved forecasts
-    learned = [m for m in runs[regions[0]].forecasts if m not in NAIVE and m not in CHRONOS_MODELS
-               and all(m in run.forecasts for run in runs.values())]
-    without = [r for r, run in runs.items() if not set(run.forecasts) - set(NAIVE) - set(CHRONOS_MODELS)]
-    if without:
-        print(f"\nNo saved forecasts of the learned baselines for {', '.join(without)}, so Chronos is compared "
-              f"with the naive baselines only. Run `python src/{BASELINE}.py --save-forecasts` first, with the same "
-              f"--regions, --start and --end, to compare it with XGBoost and LightGBM too.")
-    for run in runs.values():
-        for m in set(run.quantiles) - set(CHRONOS_MODELS) - set(learned):
-            del run.quantiles[m]
-
-    print("Saving forecasts and figures, then the report...", flush=True)
-    for region, run in runs.items():
-        if settings.save_forecasts:
-            utils.forecast_table(run.starts, run.actual, {m: run.forecasts[m] for m in list(NAIVE) + learned + CHRONOS_MODELS},
-                                 run.quantiles).to_csv(OUT_DIR / "forecasts" / f"{region}_forecasts.csv", index=False, float_format="%.3f")
-        if region == SPECIAL_REGION:
-            shown = {m: run.forecasts[m] for m in list(NAIVE)[1:] + learned + [CHRONOS, SMALL]}
-            plots.save_figure(plots.plot_example(region, run.starts, run.history, run.actual, shown, band=run.quantiles[CHRONOS],
-                                                 band_name=CHRONOS), OUT_DIR / f"{region}_example_forecast.png")
-            every = {m: run.forecasts[m] for m in list(NAIVE) + learned + CHRONOS_MODELS}
-            plots.save_figure(plots.plot_error_by_hour(region, run.actual, every, run.starts), OUT_DIR / f"{region}_error_by_hour.png")
-
-    report(runs, learned)
-
-if __name__ == "__main__":
-    main()
+def predict_weather(inputs: RegionInputs) -> Prediction:
+    """The test windows forecast by Chronos-2 without and with the weather, with raw and calibrated quantiles."""
+    cfe, weather = inputs.cfe, inputs.weather
+    assert weather is not None
+    pipeline, context_hours = load_chronos(CHRONOS)
+    val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
+    val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
+    quantiles = chronos_quantiles(pipeline, cfe, weather, inputs.starts, context_hours, "test")
+    val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, "validation")
+    forecasts = {name: q[..., QUANTILES.index(0.5)] for name, q in quantiles.items()}
+    for name in forecasts:
+        quantiles[name + CALIBRATED] = utils.calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
+    uncovered = utils.share_without_weather(weather, val_starts)
+    return Prediction(forecasts, quantiles, note=f"{len(val_starts)} validation forecasts"
+                      + (f", no weather for {uncovered:.1f}% of validation hours" if uncovered else ""))
