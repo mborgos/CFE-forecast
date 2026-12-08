@@ -1,9 +1,10 @@
+"""The tables printed in the terminal, one report per baseline, and the CSV files."""
 from dataclasses import dataclass
 from pathlib import Path
 import pandas as pd
 import utils
-from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, INTERVAL, LGB_Q, NAIVE, SPECIAL_REGION,
-                   XGB, XGB_WX, show)
+from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, INTERVAL, LGB_Q, NAIVE, SPECIAL_REGION, XGB, XGB_WX,
+                   percent_change, save_table, show)
 
 @dataclass
 class Results:
@@ -27,7 +28,7 @@ class Results:
 
     def change(self, model: str, other: str) -> pd.DataFrame:
         """MAE of model against other in %, by region and forecast day; negative: model is better."""
-        return (self.mae_of(model) / self.mae_of(other) - 1) * 100
+        return percent_change(self.mae_of(model), self.mae_of(other))
 
     def summary(self, learned: list[str]) -> pd.DataFrame:
         return utils.summary_table(self.mae, self.models, learned, self.mean_cfe)
@@ -37,6 +38,23 @@ class Results:
 def show_special_scores(r: Results):
     by_metric = pd.MultiIndex.from_product([["MAE", "RMSE", "bias"], r.models], names=["metric", "model"])
     show(f"{SPECIAL_REGION}: scores by forecast day (pp)", r.scores.loc[SPECIAL_REGION].swaplevel().reindex(by_metric))
+
+def show_special_quantiles(r: Results):
+    show(f"{SPECIAL_REGION}: quantile forecasts, pinball loss (pp) and interval", r.quantile_scores.loc[SPECIAL_REGION])
+
+# The next three take tables by region and forecast day, such as Results.change, under the name each should have in the result
+
+def special_by_day(tables: dict) -> pd.DataFrame:
+    """SPECIAL_REGION's row of each table: one row per table, by forecast day."""
+    return pd.DataFrame({name: table.loc[SPECIAL_REGION] for name, table in tables.items()}).T
+
+def mean_by_day(tables: dict) -> pd.DataFrame:
+    """The mean over regions of each table: one row per table, by forecast day."""
+    return pd.DataFrame({name: table.mean() for name, table in tables.items()}).T
+
+def over_window(tables: dict) -> pd.DataFrame:
+    """The whole 7-day window of each table: one column per table, by region."""
+    return pd.DataFrame({name: table["all"] for name, table in tables.items()})
 
 def with_mean_and_median(table: pd.DataFrame) -> pd.DataFrame:
     """table with the mean and the median over its rows, the regions, added."""
@@ -48,11 +66,11 @@ def report_baseline(r: Results):
     quantiles = None if r.quantile_scores is None else r.quantile_scores.xs(LGB_Q, level="model")
     if SPECIAL_REGION in r.regions:
         show_special_scores(r)
-        against = {"best naive, MAE (pp)": r.best_naive.loc[SPECIAL_REGION]}
+        against = {"best naive, MAE (pp)": r.best_naive}
         for name in r.own:
-            against[f"{name}, MAE (pp)"] = r.mae_of(name).loc[SPECIAL_REGION]
-            against[f"{name} against best naive (%)"] = r.change(name, "best naive").loc[SPECIAL_REGION]
-        show(f"{SPECIAL_REGION}: learned models against the best naive baseline", pd.DataFrame(against).T)
+            against[f"{name}, MAE (pp)"] = r.mae_of(name)
+            against[f"{name} against best naive (%)"] = r.change(name, "best naive")
+        show(f"{SPECIAL_REGION}: learned models against the best naive baseline", special_by_day(against))
         if quantiles is not None:
             show(f"{SPECIAL_REGION}: {LGB_Q}, pinball loss (pp) and interval", quantiles.loc[SPECIAL_REGION])
 
@@ -70,8 +88,7 @@ def report_weather(r: Results):
             show(f"{SPECIAL_REGION}: {XGB_WX}, share of the total gain (%)", r.details, decimals=1)
         show_special_scores(r)
         show(f"{SPECIAL_REGION}: weather against lags only",
-             pd.DataFrame({f"{m}, MAE (pp)": r.mae_of(m).loc[SPECIAL_REGION] for m in ("best naive", XGB, XGB_WX)}
-                          | {"weather against lags (%)": change.loc[SPECIAL_REGION]}).T)
+             special_by_day({f"{m}, MAE (pp)": r.mae_of(m) for m in ("best naive", XGB, XGB_WX)} | {"weather against lags (%)": change}))
 
     summary = r.summary(r.own)
     summary["weather against lags (%)"] = change["all"]
@@ -92,31 +109,29 @@ def report_chronos(r: Results):
     best_name = summary[list(NAIVE) + r.compared].idxmin(axis=1)
     comparators = {m: r.mae_of(m) for m in ["best naive"] + r.compared}
     comparators["best baseline"] = pd.DataFrame({region: r.mae.loc[(region, best_name[region])] for region in r.regions}).T
-    change = {(c, name): (r.mae_of(c) / other - 1) * 100              # %, negative: Chronos is better
-              for c in chronos for name, other in comparators.items()}
+    change = {(c, name): percent_change(r.mae_of(c), other) for c in chronos for name, other in comparators.items()}
 
     if SPECIAL_REGION in r.regions:
         show_special_scores(r)
-        table = pd.DataFrame({key: c.loc[SPECIAL_REGION] for key, c in change.items() if key[1] != "best baseline"}).T
+        table = special_by_day({key: c for key, c in change.items() if key[1] != "best baseline"})
         show(f"{SPECIAL_REGION}: each Chronos model against each baseline, MAE by forecast day (%, negative: Chronos is better)",
              table.rename_axis(["model", "against"]), decimals=1)
-        show(f"{SPECIAL_REGION}: quantile forecasts, pinball loss (pp) and interval", r.quantile_scores.loc[SPECIAL_REGION])
+        show_special_quantiles(r)
 
     summary["best baseline"] = best_name
     show("All regions: MAE over the 7-day window (pp)", summary)
 
-    window = pd.DataFrame({(name, c): change[(c, name)]["all"] for name in ("best naive", "best baseline") for c in chronos})
+    window = over_window({(name, c): change[(c, name)] for name in ("best naive", "best baseline") for c in chronos})
     show("All regions: Chronos against the best naive and the best baseline of each region, MAE over the 7-day window "
          "(%, negative: Chronos is better)", with_mean_and_median(window), decimals=1)
 
-    overall = pd.DataFrame({key: c["all"] for key, c in change.items()})
+    overall = over_window(change)
     mean, wins = overall.mean().unstack(), (overall < 0).sum().unstack()
     show(f"All regions: each Chronos model against each baseline, MAE over the 7-day window, mean over regions (%) "
          f"[regions where Chronos is better, of {len(r.regions)}]",
          pd.DataFrame({n: [f"{mean.loc[c, n]:+.1f} [{wins.loc[c, n]}]" for c in chronos] for n in comparators}, index=chronos))
-    by_day = pd.DataFrame({c: change[(c, "best baseline")].mean() for c in chronos}).T
     show("All regions: each Chronos model against the best baseline of each region, MAE by forecast day, mean over regions (%)",
-         by_day, decimals=1)
+         mean_by_day({c: change[(c, "best baseline")] for c in chronos}), decimals=1)
     show(f"All regions: quantile forecasts over the 7-day window (target coverage {INTERVAL}%)", utils.quantile_summary(r.quantile_scores))
 
 # Pairs compared on MAE by report_chronos_weather. "best naive": the better naive model of each day.
@@ -130,15 +145,15 @@ def report_chronos_weather(r: Results):
     if SPECIAL_REGION in r.regions:
         show_special_scores(r)
         show(f"{SPECIAL_REGION}: MAE by forecast day (%, negative: the first model is better)",
-             pd.DataFrame({name: c.loc[SPECIAL_REGION] for name, c in change.items()}).T, decimals=1)
-        show(f"{SPECIAL_REGION}: quantile forecasts, pinball loss (pp) and interval", r.quantile_scores.loc[SPECIAL_REGION])
+             special_by_day(change), decimals=1)
+        show_special_quantiles(r)
 
     show("All regions: MAE over the 7-day window (pp)", r.summary([]))
-    window = pd.DataFrame({name: c["all"] for name, c in change.items()})
+    window = over_window(change)
     show("All regions: MAE over the 7-day window (%, negative: the first model is better)", with_mean_and_median(window), decimals=1)
     print("The first model is better in: " + ", ".join(f"{name}: {n}/{len(r.regions)} regions" for name, n in (window < 0).sum().items()))
     show("All regions: MAE by forecast day, mean over regions (%, negative: the first model is better)",
-         pd.DataFrame({name: c.mean() for name, c in change.items()}).T, decimals=1)
+         mean_by_day(change), decimals=1)
 
     show(f"All regions: Chronos-2 quantile forecasts over the 7-day window (target coverage {INTERVAL}%)",
          utils.quantile_summary(r.quantile_scores))
@@ -153,12 +168,12 @@ REPORTS = {"baseline": report_baseline, "weather": report_weather, "chronos": re
 # --- CSV files ----------------------------------------------------------------------------------
 def save_tables(baseline: str, r: Results, by_hour: dict[str, pd.DataFrame], out_dir: Path):
     """The scores of a run. by_hour: utils.error_by_hour_of_day of each region, empty if it is not to be saved."""
-    utils.save_table(r.scores.round(4), out_dir / "scores_by_day.csv")
+    save_table(r.scores.round(4), out_dir / "scores_by_day.csv")
     if r.quantile_scores is not None:
         # the baseline has one model with quantiles, so its file has no model column
         table = r.quantile_scores.xs(LGB_Q, level="model") if baseline == "baseline" else r.quantile_scores
-        utils.save_table(table.round(4), out_dir / "quantile_scores_by_day.csv")
+        save_table(table.round(4), out_dir / "quantile_scores_by_day.csv")
     if by_hour:
-        utils.save_table(pd.concat(by_hour, names=["region"]).round(4), out_dir / "mae_by_hour_of_day.csv")
-    if baseline == "weather" and r.details is not None:
-        utils.save_table(r.details.round(2), out_dir / f"{SPECIAL_REGION}_weather_importance.csv")
+        save_table(pd.concat(by_hour, names=["region"]).round(4), out_dir / "mae_by_hour_of_day.csv")
+    if r.details is not None:
+        save_table(r.details.round(2), out_dir / f"{SPECIAL_REGION}_weather_importance.csv")

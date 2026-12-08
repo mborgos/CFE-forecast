@@ -7,13 +7,6 @@ Chronos-2 (https://github.com/amazon-science/chronos-forecasting), base (120M pa
 forecasts the same test windows as the other baselines, with no training on this data. With the weather, it is also
 given the five GFS variables that XGBoost + weather uses, over the context and for the 168 hours ahead, and the
 intervals are also returned calibrated on the validation period.
-
-LightGBM and XGBoost are not imported (nor cfe_7day_baseline.py, which imports them): on macOS their OpenMP
-runtime clashes with torch's and crashes. main.py compares Chronos-2 with their saved forecasts instead.
-
-configs/chronos.json has the Hugging Face model of each size, the hours of history given to Chronos-2
-(context_hours; null = its maximum, 8192 h, ~341 days) and the series per forward pass (batch_size; each
-covariate counts as a series).
 """
 from functools import cache
 import time
@@ -23,10 +16,10 @@ import pandas as pd
 import torch
 from chronos import Chronos2Pipeline
 import utils
-from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, HORIZON_HOURS, QUANTILES, WEATHER_COLUMNS, Prediction,
-                   RegionInputs, Weather)
+from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, HORIZON_DAYS, HORIZON_HOURS, MEDIAN, QUANTILES,
+                   WEATHER_COLUMNS, Prediction, RegionInputs, Weather, load_config)
 
-CONFIG = utils.load_config("chronos")
+CONFIG = load_config("chronos")
 SIZES: dict[str, str] = CONFIG["models"]
 CONTEXT_HOURS: int | None = CONFIG["context_hours"]
 BATCH_SIZE: int = CONFIG["batch_size"]
@@ -57,10 +50,10 @@ def contexts(cfe: pd.Series, starts: pd.DatetimeIndex, hours: int) -> list[np.nd
     y, rows = cfe.to_numpy(np.float32), cfe.index.get_indexer(starts)
     return [y[max(0, r - hours):r] for r in rows]
 
-def chronos_forecast(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict], batch_size: int = BATCH_SIZE) -> np.ndarray:
+def chronos_forecast(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict]) -> np.ndarray:
     """Quantile forecasts as (forecast, hour ahead, quantile). context: one %CFE array per forecast, or one dict
     per forecast with covariates (see weather_inputs). Clipped to 0-100 and sorted so quantiles never cross."""
-    q, _ = pipeline.predict_quantiles(context, prediction_length=HORIZON_HOURS, quantile_levels=QUANTILES, batch_size=batch_size)
+    q, _ = pipeline.predict_quantiles(context, prediction_length=HORIZON_HOURS, quantile_levels=QUANTILES, batch_size=BATCH_SIZE)
     q = torch.stack(q)[:, 0].float().cpu().numpy()             # the single target variate: (forecast, hour ahead, quantile)
     return np.sort(np.clip(q, 0, 100), axis=-1)
 
@@ -112,10 +105,23 @@ def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.Dat
 # - Why: the past covariates are near-observed weather, the future ones forecasts up to 7 days ahead.
 #   Chronos-2 trusts both equally, so with the weather its intervals get too narrow as the lead grows.
 # - How: both Chronos models also forecast the validation period (the VAL_MONTHS before the test period).
-#   utils.calibrate_quantiles then shifts the 0.1 and 0.9 quantiles of each forecast day until 10% and 90%
+#   calibrate_quantiles then shifts the 0.1 and 0.9 quantiles of each forecast day until 10% and 90%
 #   of the validation actuals fall below them. The median, the point forecast, is unchanged.
 # - Caveats: validation and test months are different seasons. Part of the validation period predates
 #   Chronos-2's release; if it was in the training data, the calibrated intervals are too narrow.
+
+def calibrate_quantiles(cal_actual: np.ndarray, cal_quantiles: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
+    """quantiles (forecast, hour ahead, quantile) calibrated on the same model's forecasts of an earlier period
+    (cal_actual, cal_quantiles). For each forecast day, each quantile alpha except the median is shifted by the
+    alpha-quantile of actual - q over that day's calibration hours, so that a share alpha of them falls below
+    it. The median, the point forecast, is unchanged, and no quantile crosses it."""
+    errors = (cal_actual[..., None] - cal_quantiles).reshape(len(cal_actual), HORIZON_DAYS, 24, len(QUANTILES))
+    shift = np.array([[0.0 if alpha == 0.5 else np.quantile(errors[:, k, :, j], alpha) for j, alpha in enumerate(QUANTILES)]
+                      for k in range(HORIZON_DAYS)])                         # (forecast day, quantile)
+    shifted = np.clip(quantiles + np.repeat(shift, 24, axis=0), 0, 100)
+    median = quantiles[..., [MEDIAN]]
+    return np.concatenate([np.sort(np.minimum(shifted[..., :MEDIAN], median), axis=-1), median,
+                           np.sort(np.maximum(shifted[..., MEDIAN + 1:], median), axis=-1)], axis=-1)
 
 
 # --- Forecasts of one region --------------------------------------------------------------------
@@ -130,7 +136,7 @@ def predict(inputs: RegionInputs) -> Prediction:
         if shortest < context_hours:
             short.append(f"{name} context only {shortest} h for the first forecast")
     quantiles[CHRONOS_7D] = chronos_forecast_progress(load_chronos(CHRONOS)[0], list(inputs.history.astype(np.float32)), CHRONOS_7D)
-    forecasts = {name: q[..., QUANTILES.index(0.5)] for name, q in quantiles.items()}
+    forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
     return Prediction(forecasts, quantiles, note=", ".join(short))
 
 def predict_weather(inputs: RegionInputs) -> Prediction:
@@ -142,9 +148,9 @@ def predict_weather(inputs: RegionInputs) -> Prediction:
     val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
     quantiles = chronos_quantiles(pipeline, cfe, weather, inputs.starts, context_hours, "test")
     val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, "validation")
-    forecasts = {name: q[..., QUANTILES.index(0.5)] for name, q in quantiles.items()}
+    forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
     for name in forecasts:
-        quantiles[name + CALIBRATED] = utils.calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
+        quantiles[name + CALIBRATED] = calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
     uncovered = utils.share_without_weather(weather, val_starts)
     return Prediction(forecasts, quantiles, note=f"{len(val_starts)} validation forecasts"
                       + (f", no weather for {uncovered:.1f}% of validation hours" if uncovered else ""))

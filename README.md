@@ -74,18 +74,23 @@ All of them are also scored against the two naive baselines. Options:
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather for the baselines that use it, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json` (used by `baseline` and `weather`), `lightgbm.json` and `chronos.json` (used by `chronos` and `chronos_weather`). The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every baseline, at the top of `src/utils.py`.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json` (used by `baseline` and `weather`), `lightgbm.json` and `chronos.json` (used by `chronos` and `chronos_weather`). The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every baseline, at the top of `src/utils/settings.py`.
 
 The code in `src/`:
 - `main.py`: the command line, the list of baselines and their settings (`BASELINES`), and the run itself;
 - `cfe_7day_baseline.py`: the XGBoost and LightGBM models, for `baseline` and `weather`;
 - `cfe_7day_chronos.py`: Chronos-2, for `chronos` and `chronos_weather`. Like `cfe_7day_baseline.py`, it has a `predict` and a `predict_weather` function, which take the data of one region and return its test forecasts;
-- `utils.py`: the shared settings, choosing and loading the data (with the weather repairs below), the forecast windows, the naive baselines, the scores, the calibration of quantile forecasts, and saving and reading back forecasts;
+- `utils/`, the code the baselines share. Use it with `import utils` (e.g. `utils.load_region`), without knowing which file something is in:
+  - `settings.py`: the shared settings, the names of the models, and small helpers for local times, messages and tables;
+  - `cfe_data.py`: choosing the data folder, loading the %CFE series, and the train, validation and test periods and forecast windows;
+  - `weather_data.py`: loading the GFS weather (with the repairs below) and lining it up with the forecast windows;
+  - `forecasting.py`: what a baseline is given and returns, the naive baselines, and saving and reading back forecasts;
+  - `scoring.py`: the scores;
 - `reports.py`: the tables printed in the terminal and the CSV files;
 - `plots.py`: the figures, and which of them each baseline gets (`FIGURES`);
 - `data_collection.py`: downloads the data, see above.
 
-To add a baseline, write a `predict` function for it in a `cfe_7day_*.py`, then add it to `BASELINES` in `main.py`, `REPORTS` in `reports.py` and `FIGURES` in `plots.py`, with a colour for each new model in `COLORS`.
+To add a baseline, write a `predict` function for it in a `cfe_7day_*.py`, then add it to `BASELINES` in `main.py`, `REPORTS` in `reports.py` and `FIGURES` in `plots.py`, with a colour for each new model in `COLORS` and its name in `utils/settings.py`.
 
 ## 7-day baseline
 
@@ -110,7 +115,7 @@ python src/main.py baseline
 - `scores_by_day.csv`: MAE, RMSE and bias for each region, model and forecast day;
 - `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model (plus the LightGBM 10th and 90th percentiles);
 - `quantile_scores_by_day.csv`: for LightGBM quantile, the pinball loss of each quantile and the coverage and width of the 80% interval;
-- three figures: an example forecast and the error by hour ahead for one region (`SPECIAL_REGION` in `src/utils.py`, if it is among those scored), and the error of every region.
+- three figures: an example forecast and the error by hour ahead for one region (`SPECIAL_REGION` in `src/utils/settings.py`, if it is among those scored), and the error of every region.
 
 ## 7-day XGBoost with weather
 
@@ -153,7 +158,7 @@ Chronos-2 was released on 20 Oct 2025, so a test period after that date cannot h
 
 `chronos_weather`, in the same file, gives Chronos-2 the five GFS variables of `weather` as covariates: over the context, each day's own run at leads 0-23; for the 168 hours ahead, the 00 UTC run of the start day (the same run as XGBoost + weather). It scores Chronos-2 with and without the weather against XGBoost with and without it.
 
-**Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. `chronos_weather` therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`utils.calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
+**Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. `chronos_weather` therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
 
 ```bash
 python src/main.py baseline --save-forecasts
