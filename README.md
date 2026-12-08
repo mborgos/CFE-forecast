@@ -10,7 +10,7 @@ On macOS, XGBoost and LightGBM also need the OpenMP runtime: `brew install libom
 
 ## Data collection
 
-`src/data_collection.py` downloads, for one or many regions:
+`src/data_collection` downloads, for one or many regions:
 
 - **electricity**: hourly generation per source from EIA (US), ENTSO-E (Europe) and
   Open Electricity (Australia), plus carbon intensity and emissions files;
@@ -44,11 +44,19 @@ Created `config.env` is for the data downloading purpose only.
 ### Run
 
 ```bash
-python src/data_collection.py electricity
-python src/data_collection.py weather
+python src/data_collection electricity
+python src/data_collection weather
 ```
 
 Failed requests are retried, and finished days are cached, so after an interruption run the same command.
+
+The code in `src/data_collection/`:
+- `commands.py`: the commands, and the cleaning of the electricity data;
+- `regions.py`: the regions, with their provider, weather bounding box and time zone;
+- `download_utils.py`: the settings from `config.env`, and the helpers shared by the downloads;
+- `fetch_eia.py`, `fetch_entsoe.py` and `fetch_openelectricity.py`: electricity data from each provider;
+- `fetch_weather.py`: the GFS forecasts;
+- `__main__.py` and `__init__.py`: make `python src/data_collection` and the imports in the notebooks work.
 
 ## Forecasting code
 
@@ -112,7 +120,7 @@ The LightGBM models predict %CFE directly by default. With `"predict_difference"
 
 ### With weather
 
-By default, each model is run twice on the same test windows: on the history alone, and with 11 more features from the GFS forecasts that `data_collection.py weather` writes. Everything else stays the same. The new features are:
+By default, each model is run twice on the same test windows: on the history alone, and with 11 more features from the GFS forecasts that `data_collection weather` writes. Everything else stays the same. The new features are:
 
 - **weather at the target hour** (5): forecast wind speed, temperature, dew point, solar radiation and precipitation;
 - **weather against the last 7 days** (5): each of those minus its mean at the same hour of day over the 7 days of history. For the history it uses each day's own run at leads 0-23;
@@ -120,7 +128,7 @@ By default, each model is run twice on the same test windows: on the history alo
 
 **Repairs, done when loading** (by `utils.load_weather`, for every model that uses the weather). The data files are not changed.
 - Solar radiation and precipitation come from GFS as alternating 3- and 6-hour averages (totals). The 6-hour values are turned into 3-hour ones.
-- A run missing from the download, which `data_collection.py` fills with the previous day's run (24 h off), is treated as missing.
+- A run missing from the download, which `data_collection` fills with the previous day's run (24 h off), is treated as missing.
 
 The weather is read from `weather_data/<REGION>_aggregated_weather_data.csv`, whose timestamps are the times the forecasts are for. `<REGION>_weather_forecast.csv` holds the same numbers labelled one day early, in CarbonCast's model-input format.
 
@@ -147,6 +155,6 @@ Every run prints its tables in the terminal and saves in its results folder:
 - `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model, plus the 10th and 90th percentiles of the models with quantiles.
 
 Unless you use `--no-weather`, also:
-- `mae_by_hour_of_day.csv` and `all_regions_error_by_hour_of_day.png`: the error by the local hour of day of the target, all 7 forecast days together. Time zones are those in `data_collection.py`, except MISO, which is shown in Central time;
+- `mae_by_hour_of_day.csv` and `all_regions_error_by_hour_of_day.png`: the error by the local hour of day of the target, all 7 forecast days together. Time zones are those in `data_collection/regions.py`, except MISO, which is shown in Central time;
 - for `xgboost` and `lightgbm`, `<REGION>_weather_importance.csv` for `SPECIAL_REGION`: each weather feature's share of the total gain;
 - for `xgboost` and `lightgbm`, in `by_region/`: `<REGION>_error_by_hour.png` and `<REGION>_error_by_hour_of_day.png` for every region, instead of the one `<REGION>_error_by_hour.png` above.

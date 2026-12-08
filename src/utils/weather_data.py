@@ -8,7 +8,7 @@ from utils.settings import HISTORY_DAYS, HISTORY_HOURS, HORIZON_HOURS
 
 
 # --- GFS weather forecasts --------------------------------------------------------------------
-# - The files: `data_collection.py weather` writes, per region, one 168-hour block per daily 00 UTC
+# - The files: `data_collection weather` writes, per region, one 168-hour block per daily 00 UTC
 #   GFS run to weather_data/<REGION>_aggregated_weather_data.csv. Row h of the run of day D is the
 #   forecast for D 00:00 + h hours (row 0 is the previous run's 24-hour forecast). The variables are
 #   averages over the region's bounding box. <REGION>_weather_forecast.csv holds the same blocks
@@ -18,7 +18,7 @@ from utils.settings import HISTORY_DAYS, HISTORY_HOURS, HORIZON_HOURS
 #   * GFS gives solar radiation as averages, and precipitation as totals, over 0-3 h, 0-6 h, 6-9 h,
 #     6-12 h, ... The files repeat each 6-hour value over the second 3 hours of its bucket; it is
 #     turned into the 3-hour value, 2 avg(0-6) - avg(0-3) and acc(0-6) - acc(0-3).
-#   * A run missing from the download is filled by data_collection.py with the previous day's run,
+#   * A run missing from the download is filled by data_collection with the previous day's run,
 #     which puts it 24 hours off. Such runs are treated as missing.
 
 WEATHER_COLUMNS = {"wind speed": "forecast_avg_wind_speed_wMean", "temperature": "forecast_avg_temperature_wMean",

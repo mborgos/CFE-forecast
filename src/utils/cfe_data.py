@@ -9,7 +9,7 @@ from utils.settings import (CFE_SOURCES, HISTORY_HOURS, HORIZON_HOURS, REGION_TZ
 
 
 # --- Where the data is ------------------------------------------------------------------------
-# Either data/ in the repository, where data_collection.py writes, or the Hugging Face dataset, which is downloaded
+# Either data/ in the repository, where data_collection writes, or the Hugging Face dataset, which is downloaded
 # once and cached. A run reads everything from one of the two and never mixes them.
 
 LOCAL_DATA_DIR = ROOT / "data"
@@ -59,7 +59,7 @@ def data_dir() -> Path:
 
 # --- The %CFE series --------------------------------------------------------------------------
 def load_cfe(region: str, cfe_sources: list[str] = CFE_SOURCES, start: str | None = None, end: str | None = None):
-    """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes:
+    """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection writes:
     every hour present, no gaps and no negative generation. An hour with no generation at all takes the
     previous hour's value. start and end (dates such as "2024-01-01", end included) keep only that period."""
     df = pd.read_csv(electricity_file(data_dir(), region), index_col=0, parse_dates=["UTC time"])
@@ -79,7 +79,7 @@ def load_region(region: str, start: str | None = None, end: str | None = None) -
             f"{region}: the data covers {cfe.index[0]:%Y-%m-%d} to {cfe.index[-1]:%Y-%m-%d}, which is too short. "
             f"The last {TEST_MONTHS} months are the test period and the {VAL_MONTHS} months before are for validation, "
             f"so each region needs well over {TEST_MONTHS + VAL_MONTHS} months of data. "
-            "Choose a longer period with --start/--end, download more data with `python src/data_collection.py electricity`, "
+            "Choose a longer period with --start/--end, download more data with `python src/data_collection electricity`, "
             "or use the Hugging Face dataset with --data hf.")
     return cfe
 
@@ -95,11 +95,11 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
         regions = sorted(target_regions)
     if not regions:
         raise SystemExit(f"No <REGION>/<REGION>_lifecycle_emissions.csv in {data_dir()}. "
-                         "Download the data with `python src/data_collection.py electricity` first, or use --data hf.")
+                         "Download the data with `python src/data_collection electricity` first, or use --data hf.")
     if weather:
         no_weather = [r for r in regions if not weather_file(data_dir(), r).exists()]
         if target_regions and no_weather:
-            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection.py weather` first, "
+            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection weather` first, "
                              "or use --data hf or --no-weather.")
         if no_weather:
             print(f"skipped, no weather data: {', '.join(no_weather)}")
