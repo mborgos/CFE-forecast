@@ -52,7 +52,7 @@ def results_dir(run_name: str) -> Path:
 
 
 # --- Local time -------------------------------------------------------------------------------
-# Time zone of each region's clock, for the local times in tables and figures: the zones data_collection.py
+# Time zone of each region's clock, for the local times in tables and figures: the zones data_collection/regions.py
 # lists, except MISO, which EIA reports in Eastern time although most of its footprint keeps Central time.
 
 REGION_TZ = {"CISO": "US/Pacific", "BPAT": "US/Pacific", "ERCO": "US/Central", "MISO": "US/Central", "SWPP": "US/Central",
