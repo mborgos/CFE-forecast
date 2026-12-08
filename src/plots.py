@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 import utils
 from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, HISTORY_HOURS, HORIZON_DAYS, HORIZON_HOURS,
-                   INTERVAL, LAST_DAY, LGB, LGB_Q, LGB_Q_WX, LGB_WX, MEAN_7D, REGION_TZ, SPECIAL_REGION, START_HOUR, XGB, XGB_WX,
-                   Run, shown_path, to_local)
+                   INTERVAL, LAST_DAY, LGB, LGB_Q, LGB_Q_WX, LGB_WX, MEAN_7D, REGION_TZ, SPECIAL_REGION, START_HOUR, TFT,
+                   TFT_Q, TFT_Q_WX, TFT_WX, XGB, XGB_WX, Run, shown_path, to_local)
 
 
 # One fixed colour per model, in every chart. A model's calibrated intervals (chronos with weather) are drawn
@@ -16,7 +16,8 @@ from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, H
 COLORS = {LAST_DAY: "#2a78d6", MEAN_7D: "#eb6834",
           XGB: "#1baf7a", XGB_WX: "#6a4ce2",
           LGB: "#8a4fd0", LGB_Q: "#d4417a", LGB_WX: "#8f2424", LGB_Q_WX: "#8f2424",
-          CHRONOS: "#7a6000", CHRONOS_7D: "#7a6000", CHRONOS_SMALL: "#881177", CHRONOS_WX: "#005588"}
+          CHRONOS: "#7a6000", CHRONOS_7D: "#7a6000", CHRONOS_SMALL: "#881177", CHRONOS_WX: "#005588",
+          TFT: "#0f9bb5", TFT_Q: "#b8860b", TFT_WX: "#244f8f", TFT_Q_WX: "#244f8f"}
 COLORS |= {m + CALIBRATED: COLORS[m] for m in (CHRONOS, CHRONOS_WX)}
 LINESTYLES = {CHRONOS_7D: "--"}       # models drawn with a non-solid line: here the same model as Chronos-2, given less history
 INK, MUTED, AXIS, GRID, SURFACE = "#52514e", "#898781", "#c3c2b7", "#e1e0d9", "#fcfcfb"
@@ -211,6 +212,9 @@ FIGURES = {
                                regions=(MEAN_7D, XGB_WX, LGB_WX, CHRONOS, CHRONOS_WX),
                                hour_ahead=(MEAN_7D, XGB_WX, LGB_WX, CHRONOS, CHRONOS_WX),
                                hour_of_day=(XGB_WX, LGB_WX, CHRONOS_WX)),
+    "tft": Figures(example=(MEAN_7D, XGB, LGB_Q, TFT, TFT_Q), band=TFT_Q, regions=(MEAN_7D, XGB, LGB, LGB_Q, TFT, TFT_Q)),
+    "tft_weather": Figures(example=(XGB_WX, LGB_WX, TFT_WX), band=TFT_Q_WX, regions=(MEAN_7D, XGB_WX, LGB_WX, TFT, TFT_WX),
+                           hour_ahead=(MEAN_7D, XGB_WX, LGB_WX, TFT, TFT_WX), hour_of_day=(XGB_WX, LGB_WX, TFT, TFT_WX)),
 }
 
 def save_figures(run_name: str, runs: dict[str, Run], models: list[str], summary: pd.DataFrame,
