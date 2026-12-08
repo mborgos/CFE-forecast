@@ -87,7 +87,7 @@ def report_lags(r: Results):
     show_quantile_summary(r)
 
 def report_weather(r: Results):
-    """XGBoost or LightGBM without and with the weather."""
+    """XGBoost, LightGBM or TFT without and with the weather."""
     with_weather = [m for m in r.new_models if m.endswith(WEATHER)]
     pairs = [(m, m.removesuffix(WEATHER)) for m in with_weather]
     pairs += [(m, saved) for m in with_weather for saved in r.saved_models if saved.endswith(WEATHER)]
@@ -103,8 +103,10 @@ def report_weather(r: Results):
     show("All regions: MAE over the 7-day window (pp)", r.summary(r.learned))
     show("All regions: MAE over the 7-day window (%, negative: the first model is better)",
          with_mean_and_median(over_window(change)), decimals=1)
-    for name, table in change.items():
-        show(f"All regions: {name.removesuffix(' (%)')} by forecast day (%)", with_mean_and_median(table), decimals=1)
+    show("All regions: MAE by forecast day, mean over regions (%, negative: the first model is better)", mean_by_day(change), decimals=1)
+    for m in with_weather:
+        table = r.change(m, m.removesuffix(WEATHER))
+        show(f"All regions: {m} against {m.removesuffix(WEATHER)} by forecast day (%)", with_mean_and_median(table), decimals=1)
     show("All regions: MAE by forecast day (pp)", r.mae)
     show_quantile_summary(r)
 
@@ -171,10 +173,22 @@ def report_chronos_weather(r: Results):
         show(f"All regions: {metric.replace('width', 'width (pp)')} by forecast day, mean over regions",
              r.quantile_scores.xs(metric, level="metric").groupby(level="model", sort=False).mean(), decimals=1)
 
+def report_tft(r: Results):
+    """TFT from the history of %CFE only."""
+    if SPECIAL_REGION in r.regions:
+        show_special_scores(r)
+        show_special_quantiles(r)
+    show("All regions: MAE over the 7-day window (pp)", r.summary(r.learned))
+    for name in r.new_models:
+        show(f"All regions: {name} against each other model, MAE by forecast day, mean over regions (%, negative: {name} is better)",
+             mean_by_day({other: r.change(name, other) for other in ["best naive"] + r.saved_models}), decimals=1)
+    show_quantile_summary(r)
+
 # By run: the model group, with _weather unless it is run with --no-weather
 REPORTS = {"xgboost": report_lags, "xgboost_weather": report_weather,
            "lightgbm": report_lags, "lightgbm_weather": report_weather,
-           "chronos": report_chronos, "chronos_weather": report_chronos_weather}
+           "chronos": report_chronos, "chronos_weather": report_chronos_weather,
+           "tft": report_tft, "tft_weather": report_weather}
 
 
 # --- CSV files ----------------------------------------------------------------------------------

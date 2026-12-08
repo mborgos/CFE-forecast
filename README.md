@@ -63,20 +63,23 @@ python src/main.py <group> [options]
 | `xgboost` | XGBoost | XGBoost | |
 | `lightgbm` | LightGBM and LightGBM quantile | LightGBM and LightGBM quantile | `xgboost` |
 | `chronos` | Chronos-2 | Chronos-2, Chronos-2 small, Chronos-2 (7 days) | `xgboost`, `lightgbm` |
+| `tft` | TFT and TFT quantile | TFT and TFT quantile | `xgboost`, `lightgbm` |
 
 Every group is also scored against the two naive baselines, last day and 7-day mean.
 
-`lightgbm` and `chronos` are compared with the forecasts that other groups saved. To get the comparison, first run those groups with `--save-forecasts` and the same `--regions`, `--start`, `--end` and `--no-weather`. A group that a region has no saved forecasts of is left out of the comparison.
+`lightgbm`, `chronos` and `tft` are compared with the forecasts that other groups saved. To get the comparison, first run those groups with `--save-forecasts` and the same `--regions`, `--start`, `--end` and `--no-weather`. A group that a region has no saved forecasts of is left out of the comparison.
 
 ```bash
 # without and with weather
 python src/main.py xgboost --save-forecasts
 python src/main.py lightgbm --save-forecasts
 python src/main.py chronos
+python src/main.py tft
 
 python src/main.py xgboost --no-weather --save-forecasts
 python src/main.py lightgbm --no-weather --save-forecasts
 python src/main.py chronos --no-weather
+python src/main.py tft --no-weather
 ```
 
 Options:
@@ -90,7 +93,7 @@ The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7d
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json` and `chronos.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
 To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `REPORTS` in `reports.py` and `FIGURES` in `plots.py`.
 
@@ -136,6 +139,17 @@ Chronos-2 was released on 20 Oct 2025, so a test period after that date cannot h
 **Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. The run therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
 
 The model weights are downloaded from Hugging Face on the first run. The models run on the GPU when there is one (CUDA, or MPS on Apple silicon). The context length and batch size are in `configs/chronos.json`.
+
+## Temporal Fusion Transformer (`tft`)
+
+`src/models/tft_model.py` trains a small Temporal Fusion Transformer (https://arxiv.org/abs/1912.09363) for each region, written in plain PyTorch. From the 168 hours of history and the calendar it predicts the difference to the 7-day mean for all 168 hours ahead at once. Early stopping on the validation period picks the number of epochs, then the model is trained again on everything before the test period.
+
+- **TFT**: trained on the median only, a point forecast;
+- **TFT quantile**: the same network trained on the 10th, 50th and 90th percentiles together. The median is its point forecast, and the 10th-90th range is an 80% interval.
+
+With the weather, the network is also given the five GFS variables for the history (each day's own run at leads 0-23) and for the hours ahead (the 00 UTC run of the start day), and whether they are missing.
+
+It runs on the GPU when there is one, and is slow without. In `configs/tft.json`, a larger `window_step_hours` (hours between the starts of training windows) or a smaller `hidden_size` makes it faster.
 
 ## Output
 

@@ -1,0 +1,10 @@
+{
+  "hidden_size": 32,
+  "heads": 4,
+  "dropout": 0.1,
+  "learning_rate": 0.001,
+  "batch_size": 64,
+  "max_epochs": 30,
+  "patience": 4,
+  "window_step_hours": 6
+}

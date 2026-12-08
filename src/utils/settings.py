@@ -37,8 +37,10 @@ LAST_DAY, MEAN_7D = "last day", "7-day mean"
 NAIVE = [LAST_DAY, MEAN_7D]         # the naive baselines, models/naive.py
 XGB, LGB, LGB_Q = "XGBoost", "LightGBM", "LightGBM quantile"
 CHRONOS, CHRONOS_SMALL, CHRONOS_7D = "Chronos-2", "Chronos-2 small", "Chronos-2 (7 days)"
+TFT, TFT_Q = "TFT", "TFT quantile"
 WEATHER = " + weather"              # suffix for the model that is also given the GFS weather
 XGB_WX, LGB_WX, LGB_Q_WX, CHRONOS_WX = XGB + WEATHER, LGB + WEATHER, LGB_Q + WEATHER, CHRONOS + WEATHER
+TFT_WX, TFT_Q_WX = TFT + WEATHER, TFT_Q + WEATHER
 CALIBRATED = " (calibrated)"        # suffix for a model's calibrated intervals
 
 def load_config(name: str) -> dict[str, Any]:

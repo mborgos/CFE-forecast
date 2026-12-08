@@ -11,8 +11,8 @@ import plots
 import reports
 import utils
 from models import naive
-from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, XGB,
-                   XGB_WX, Prediction, RegionInputs, Run, results_dir)
+from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, TFT,
+                   TFT_Q, TFT_Q_WX, TFT_WX, XGB, XGB_WX, Prediction, RegionInputs, Run, results_dir)
 
 
 # --- The model groups ---------------------------------------------------------------------------
@@ -33,6 +33,8 @@ MODEL_GROUPS = {
                            weather_models=[LGB, LGB_Q, LGB_WX, LGB_Q_WX], compare_with=("xgboost",)),
     "chronos": ModelGroup("Chronos-2, zero-shot", "chronos_model", [CHRONOS, CHRONOS_SMALL, CHRONOS_7D],
                           weather_models=[CHRONOS, CHRONOS_WX], compare_with=("xgboost", "lightgbm")),
+    "tft": ModelGroup("Temporal Fusion Transformer, point and quantile forecasts", "tft_model", [TFT, TFT_Q],
+                      weather_models=[TFT, TFT_Q, TFT_WX, TFT_Q_WX], compare_with=("xgboost", "lightgbm")),
 }
 
 
@@ -101,7 +103,7 @@ def forecast_regions(settings: argparse.Namespace, run_name: str, regions: list[
     """The forecasts of every region, and Prediction.details of SPECIAL_REGION.
     new_models: the models to run now; saved_models: the models whose forecasts are loaded, by the run that saved them."""
     # Only the file of this group is imported: on macOS, XGBoost and LightGBM crash when loaded together with the torch that
-    # Chronos-2 uses
+    # Chronos-2 and TFT use
     predict = importlib.import_module(f"models.{MODEL_GROUPS[settings.group].file}").predict
     runs, details, run_start = {}, None, time.time()
     for number, region in enumerate(regions, 1):
