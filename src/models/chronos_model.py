@@ -1,10 +1,10 @@
 """7-day %CFE forecasts with Chronos-2, a pretrained time-series model, used zero-shot, without and with GFS weather.
 
-    python src/main.py chronos              Chronos-2 and Chronos-2 small, from the %CFE series alone
-    python src/main.py chronos_weather      Chronos-2 without and with the weather as covariates
+    python src/main.py chronos                   Chronos-2 without and with the weather as covariates
+    python src/main.py chronos --no-weather      Chronos-2 and Chronos-2 small, from the %CFE series alone
 
 Chronos-2 (https://github.com/amazon-science/chronos-forecasting), base (120M parameters) and small (28M),
-forecasts the same test windows as the other baselines, with no training on this data. With the weather, it is also
+forecasts the same test windows as the other models, with no training on this data. With the weather, it is also
 given the five GFS variables that XGBoost + weather uses, over the context and for the 168 hours ahead, and the
 intervals are also returned calibrated on the validation period.
 """
@@ -16,7 +16,7 @@ import pandas as pd
 import torch
 from chronos import Chronos2Pipeline
 import utils
-from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, HORIZON_DAYS, HORIZON_HOURS, MEDIAN, QUANTILES,
+from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_WX, HORIZON_DAYS, HORIZON_HOURS, MEDIAN, QUANTILES,
                    WEATHER_COLUMNS, Prediction, RegionInputs, Weather, load_config)
 
 CONFIG = load_config("chronos")
@@ -73,7 +73,7 @@ def chronos_forecast_progress(pipeline: Chronos2Pipeline, context: list[np.ndarr
 
 
 # --- Weather as Chronos-2 covariates ------------------------------------------------------------
-# The weather of XGBoost + weather in cfe_7day_baseline.py (same variables, repairs and GFS run per forecast), given as:
+# The weather of XGBoost + weather in tree_features.py (same variables, repairs and GFS run per forecast), given as:
 #   past covariates     over the context hours, from each day's own run at leads 0-23 (near-observed weather)
 #   future covariates   over the 168 hours ahead, from the 00 UTC run of the start day
 # Missing weather is NaN, which Chronos-2 treats as missing. It is not told how %CFE depends on the weather:
@@ -91,14 +91,18 @@ def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.
             for i, target in enumerate(context)]
 
 def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int,
-                      period: str = "test") -> dict[str, np.ndarray]:
-    """Chronos-2 forecasts without and with the weather: {model: (forecast, hour ahead, quantile)}."""
+                      models: list[str], period: str) -> dict[str, np.ndarray]:
+    """The forecasts of the chosen models, CHRONOS or CHRONOS_WX: {model: (forecast, hour ahead, quantile)}."""
     # With the weather a forecast is 6 series, so a batch holds ~10 forecasts: as fast on an M4, far less memory
     context = contexts(cfe, starts, context_hours)
-    without = chronos_forecast_progress(pipeline, context, f"{period:10} {CHRONOS}")
-    print(f"    {period:10} preparing weather covariates...", flush=True)
-    inputs = weather_inputs(weather, starts, context)
-    return {CHRONOS: without, CHRONOS_WX: chronos_forecast_progress(pipeline, inputs, f"{period:10} {CHRONOS_WX}")}
+    quantiles = {}
+    for name in models:
+        inputs = context
+        if name == CHRONOS_WX:
+            print(f"    {period:10} preparing weather covariates...", flush=True)
+            inputs = weather_inputs(weather, starts, context)
+        quantiles[name] = chronos_forecast_progress(pipeline, inputs, f"{period:10} {name}")
+    return quantiles
 
 
 # --- Calibrated intervals -----------------------------------------------------------------------
@@ -125,32 +129,39 @@ def calibrate_quantiles(cal_actual: np.ndarray, cal_quantiles: np.ndarray, quant
 
 
 # --- Forecasts of one region --------------------------------------------------------------------
-def predict(inputs: RegionInputs) -> Prediction:
-    """The test windows forecast by Chronos-2, Chronos-2 small and Chronos-2 given only the 7 days of history."""
+def predict_lags(inputs: RegionInputs, models: list[str]) -> Prediction:
+    """The test windows forecast by the chosen models: CHRONOS, CHRONOS_SMALL or CHRONOS_7D, which is CHRONOS given only
+    the 7 days of history."""
     quantiles, short = {}, []
-    for name in (CHRONOS, CHRONOS_SMALL):
+    for name in models:
+        if name == CHRONOS_7D:
+            pipeline, _ = load_chronos(CHRONOS)
+            quantiles[name] = chronos_forecast_progress(pipeline, list(inputs.history.astype(np.float32)), name)
+            continue
         pipeline, context_hours = load_chronos(name)
         context = contexts(inputs.cfe, inputs.starts, context_hours)
         quantiles[name] = chronos_forecast_progress(pipeline, context, name)
         shortest = min(len(c) for c in context)
         if shortest < context_hours:
             short.append(f"{name} context only {shortest} h for the first forecast")
-    quantiles[CHRONOS_7D] = chronos_forecast_progress(load_chronos(CHRONOS)[0], list(inputs.history.astype(np.float32)), CHRONOS_7D)
     forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
     return Prediction(forecasts, quantiles, note=", ".join(short))
 
-def predict_weather(inputs: RegionInputs) -> Prediction:
-    """The test windows forecast by Chronos-2 without and with the weather, with raw and calibrated quantiles."""
+def predict_weather(inputs: RegionInputs, models: list[str]) -> Prediction:
+    """The test windows forecast by the chosen models, CHRONOS or CHRONOS_WX, with raw and calibrated quantiles."""
     cfe, weather = inputs.cfe, inputs.weather
     assert weather is not None
     pipeline, context_hours = load_chronos(CHRONOS)
     val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
     val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
-    quantiles = chronos_quantiles(pipeline, cfe, weather, inputs.starts, context_hours, "test")
-    val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, "validation")
+    quantiles = chronos_quantiles(pipeline, cfe, weather, inputs.starts, context_hours, models, "test")
+    val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, models, "validation")
     forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
     for name in forecasts:
         quantiles[name + CALIBRATED] = calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
     uncovered = utils.share_without_weather(weather, val_starts)
     return Prediction(forecasts, quantiles, note=f"{len(val_starts)} validation forecasts"
                       + (f", no weather for {uncovered:.1f}% of validation hours" if uncovered else ""))
+
+def predict(inputs: RegionInputs, models: list[str]) -> Prediction:
+    return predict_lags(inputs, models) if inputs.weather is None else predict_weather(inputs, models)

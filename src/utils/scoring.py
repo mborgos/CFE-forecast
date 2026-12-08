@@ -2,8 +2,8 @@
 import numpy as np
 import pandas as pd
 from utils import cfe_data
-from utils.forecasting import NAIVE, Run
-from utils.settings import DAY_LABELS, HORIZON_DAYS, INTERVAL, QUANTILES, to_local
+from utils.forecasting import Run
+from utils.settings import DAY_LABELS, HORIZON_DAYS, INTERVAL, NAIVE, QUANTILES, to_local
 
 
 def score(actual: np.ndarray, forecast: np.ndarray) -> pd.DataFrame:
@@ -65,7 +65,7 @@ def percent_change(mae, other):
 def best_naive(all_mae: pd.DataFrame) -> pd.DataFrame:
     """MAE of the better naive baseline of each region and forecast day, from MAE by (region, model) and
     forecast day; "all" is the mean over the days, so the baseline can differ from day to day."""
-    best = all_mae[all_mae.index.get_level_values("model").isin(list(NAIVE))].groupby(level="region").min()
+    best = all_mae[all_mae.index.get_level_values("model").isin(NAIVE)].groupby(level="region").min()
     best["all"] = best[DAY_LABELS[:-1]].mean(axis=1)
     return best
 

@@ -99,12 +99,13 @@ def find_regions(target_regions: Sequence[str] | None = None, weather: bool = Fa
     if weather:
         no_weather = [r for r in regions if not weather_file(data_dir(), r).exists()]
         if target_regions and no_weather:
-            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection.py weather` first, or use --data hf.")
+            raise SystemExit(f"No weather for {', '.join(no_weather)}: run `python src/data_collection.py weather` first, "
+                             "or use --data hf or --no-weather.")
         if no_weather:
             print(f"skipped, no weather data: {', '.join(no_weather)}")
         regions = [r for r in regions if r not in no_weather]
         if not regions:
-            raise SystemExit("No region has both electricity and weather data.")
+            raise SystemExit("No region has both electricity and weather data. Use --data hf or --no-weather.")
     return regions
 
 

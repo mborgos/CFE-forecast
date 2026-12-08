@@ -6,7 +6,7 @@ Python 3.12 or newer.
 ```bash
 pip install -r requirements.txt
 ```
-On macOS, XGBoost and LightGBM also needs the OpenMP runtime: `brew install libomp`.
+On macOS, XGBoost and LightGBM also need the OpenMP runtime: `brew install libomp`.
 
 ## Data collection
 
@@ -52,125 +52,101 @@ Failed requests are retried, and finished days are cached, so after an interrupt
 
 ## Forecasting code
 
-Every baseline is run with `src/main.py`:
+The models are run using `src/main.py`. Each group is a set of models that are run and scored together:
 
 ```bash
-python src/main.py <baseline> [options]
+python src/main.py <group> [options]
 ```
 
-| `<baseline>` | models | needs weather forecast | compared with the saved forecasts of |
+| `<group>` | models with weather data | models with `--no-weather` option | compared with the saved forecasts of |
 |---|---|---|---|
-| `baseline` | XGBoost, LightGBM, LightGBM quantile | no | |
-| `weather` | XGBoost, XGBoost + weather | yes | |
-| `chronos` | Chronos-2, Chronos-2 small, Chronos-2 (7 days) | no | `baseline` |
-| `chronos_weather` | Chronos-2, Chronos-2 + weather | yes | `weather` |
+| `xgboost` | XGBoost | XGBoost | |
+| `lightgbm` | LightGBM and LightGBM quantile | LightGBM and LightGBM quantile | `xgboost` |
+| `chronos` | Chronos-2 | Chronos-2, Chronos-2 small, Chronos-2 (7 days) | `xgboost`, `lightgbm` |
 
-All of them are also scored against the two naive baselines. Options:
-- `--regions CISO DE ...`: regions to score (default: every region with the data the baseline needs).
+Every group is also scored against the two naive baselines, last day and 7-day mean.
+
+`lightgbm` and `chronos` are compared with the forecasts that other groups saved. To get the comparison, first run those groups with `--save-forecasts` and the same `--regions`, `--start`, `--end` and `--no-weather`. A group that a region has no saved forecasts of is left out of the comparison.
+
+```bash
+# without and with weather
+python src/main.py xgboost --save-forecasts
+python src/main.py lightgbm --save-forecasts
+python src/main.py chronos
+
+python src/main.py xgboost --no-weather --save-forecasts
+python src/main.py lightgbm --no-weather --save-forecasts
+python src/main.py chronos --no-weather
+```
+
+Options:
+- `--no-weather`: run only the models without weather, which need only electricity data. By default, the models are run without and with the GFS weather forecasts.
+- `--regions CISO DE ...`: regions to score (default: every region with electricity and weather data, or with `--no-weather` every region with electricity data).
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
 - `--data auto|local|hf`: where the data comes from, see below (default: `auto`).
-- `--models xgboost lightgbm lightgbm-quantile`: the learned models to run (default: all three). Only for `baseline`.
 
-**Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather for the baselines that use it, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
+The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7day_<group>/` with `--no-weather`.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json` (used by `baseline` and `weather`), `lightgbm.json` and `chronos.json` (used by `chronos` and `chronos_weather`). The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every baseline, at the top of `src/utils/settings.py`.
+**Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-The code in `src/`:
-- `main.py`: the command line, the list of baselines and their settings (`BASELINES`), and the run itself;
-- `cfe_7day_baseline.py`: the XGBoost and LightGBM models, for `baseline` and `weather`;
-- `cfe_7day_chronos.py`: Chronos-2, for `chronos` and `chronos_weather`. Like `cfe_7day_baseline.py`, it has a `predict` and a `predict_weather` function, which take the data of one region and return its test forecasts;
-- `utils/`, the code the baselines share. Use it with `import utils` (e.g. `utils.load_region`), without knowing which file something is in:
-  - `settings.py`: the shared settings, the names of the models, and small helpers for local times, messages and tables;
-  - `cfe_data.py`: choosing the data folder, loading the %CFE series, and the train, validation and test periods and forecast windows;
-  - `weather_data.py`: loading the GFS weather (with the repairs below) and lining it up with the forecast windows;
-  - `forecasting.py`: what a baseline is given and returns, the naive baselines, and saving and reading back forecasts;
-  - `scoring.py`: the scores;
-- `reports.py`: the tables printed in the terminal and the CSV files;
-- `plots.py`: the figures, and which of them each baseline gets (`FIGURES`);
-- `data_collection.py`: downloads the data, see above.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json` and `chronos.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
-To add a baseline, write a `predict` function for it in a `cfe_7day_*.py`, then add it to `BASELINES` in `main.py`, `REPORTS` in `reports.py` and `FIGURES` in `plots.py`, with a colour for each new model in `COLORS` and its name in `utils/settings.py`.
+To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `REPORTS` in `reports.py` and `FIGURES` in `plots.py`.
 
-## 7-day baseline
+The last 6 months of the data are the test period and the 6 months before are for validation, so each region needs well over a year of data.
 
-`src/cfe_7day_baseline.py` sets the bar for 7-day forecasts of the carbon-free energy share (%CFE). It reads the `<REGION>_lifecycle_emissions.csv` files that `data_collection.py electricity` writes, and scores every region it finds. It does not use the weather.
+## Naive baselines
 
-Models, all trained on historical lags only:
- 
-- **last day** and **7-day mean**: naive baselines that repeat yesterday, or the average of the last 7 days, hour by hour;
-- **XGBoost**: predicts the correction to the 7-day mean, with one model for day 1 and one for days 2-7;
-- **LightGBM**: predicts %CFE directly, with one model for all 7 days;
-- **LightGBM quantile**: predicts the 10th, 50th and 90th percentiles of %CFE directly. The median is its point forecast, and the 10th-90th range is an 80% interval.
+**last day** and **7-day mean** repeat yesterday, or the average of the last 7 days, hour by hour. They are in `src/models/naive.py` and are part of every run.
 
+## XGBoost and LightGBM (`xgboost` and `lightgbm`)
 
-The last 6 months of the data are the test period and the 6 months before are for validation (early stopping), so each region needs well over a year of data.
+Both are trained on the history of %CFE, with the same 46 features (`src/models/tree_features.py`), and use the validation period for early stopping:
 
-### Run
-```bash
-python src/main.py baseline
-```
+- **XGBoost**: predicts the difference to the 7-day mean, with one model for day 1 and one for days 2-7;
+- **LightGBM**: predicts %CFE, with one model for all 7 days;
+- **LightGBM quantile**: predicts the 10th, 50th and 90th percentiles of %CFE. The median is its point forecast, and the 10th-90th range is an 80% interval.
 
-**Output:** tables in the terminal. In `results/cfe_7day_baseline/`:
-- `scores_by_day.csv`: MAE, RMSE and bias for each region, model and forecast day;
-- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model (plus the LightGBM 10th and 90th percentiles);
-- `quantile_scores_by_day.csv`: for LightGBM quantile, the pinball loss of each quantile and the coverage and width of the 80% interval;
-- three figures: an example forecast and the error by hour ahead for one region (`SPECIAL_REGION` in `src/utils/settings.py`, if it is among those scored), and the error of every region.
+The LightGBM models predict %CFE directly by default. With `"predict_difference": true` in `configs/lightgbm.json` they predict the difference to the 7-day mean instead, like XGBoost. Both settings write to the same results folder, so copy it before running the other one if you want to compare them.
 
-## 7-day XGBoost with weather
+### With weather
 
-`weather`, also in `src/cfe_7day_baseline.py`, adds the GFS forecasts that `data_collection.py weather` writes to the baseline's XGBoost. It keeps the same target, the same two models, parameters, training windows and early stopping, and adds 11 inputs on top of the 46 lag features:
+By default, each model is run twice on the same test windows: on the history alone, and with 11 more features from the GFS forecasts that `data_collection.py weather` writes. Everything else stays the same. The new features are:
 
 - **weather at the target hour** (5): forecast wind speed, temperature, dew point, solar radiation and precipitation;
 - **weather against the last 7 days** (5): each of those minus its mean at the same hour of day over the 7 days of history. For the history it uses each day's own run at leads 0-23;
 - **forecast lead** (1): hours from the run to the target time.
 
-It fits the lag-only XGBoost again in the same run and scores both, with the two naive baselines, on the same test windows.
-
-**Repairs, done when loading** (by `utils.load_weather`, for every baseline that uses the weather). The data files are not changed.
+**Repairs, done when loading** (by `utils.load_weather`, for every model that uses the weather). The data files are not changed.
 - Solar radiation and precipitation come from GFS as alternating 3- and 6-hour averages (totals). The 6-hour values are turned into 3-hour ones.
 - A run missing from the download, which `data_collection.py` fills with the previous day's run (24 h off), is treated as missing.
 
-It reads `weather_data/<REGION>_aggregated_weather_data.csv`, whose timestamps are the times the forecasts are for. `<REGION>_weather_forecast.csv` holds the same numbers labelled one day early, in CarbonCast's model-input format.
+The weather is read from `weather_data/<REGION>_aggregated_weather_data.csv`, whose timestamps are the times the forecasts are for. `<REGION>_weather_forecast.csv` holds the same numbers labelled one day early, in CarbonCast's model-input format.
 
-```bash
-python src/main.py weather                       # every region with electricity and weather data
-python src/main.py weather --regions CISO DE
-```
+## Chronos-2, zero-shot (`chronos`)
 
-**Output:** tables in the terminal. In `results/cfe_7day_weather/`:
-- `scores_by_day.csv`;
-- `all_regions_mae.png` and, for `SPECIAL_REGION`, `<REGION>_example_forecast.png` (on the region's local time), as in the baseline;
-- in `by_region/`, for every region:
-  - `<REGION>_error_by_hour.png`: error by hour ahead, with the target's time of day in UTC and local time under the axis;
-  - `<REGION>_error_by_hour_of_day.png`: error by the local hour of day of the target, all 7 forecast days together;
-- `all_regions_error_by_hour_of_day.png` (one panel per region: 7-day mean and both XGBoost models) and `mae_by_hour_of_day.csv` (every region and model). Time zones are those in `data_collection.py`, except MISO, which is shown in Central time;
-- for `SPECIAL_REGION`, `<REGION>_weather_importance.csv`: each weather feature's share of the total gain.
-
-## 7-day Chronos-2 (zero-shot)
-
-`src/cfe_7day_chronos.py` forecasts the same test windows with Chronos-2 (https://github.com/amazon-science/chronos-forecasting), a pretrained time-series model used zero-shot: it is not trained or tuned on this data. In one pass it gives the 10th, 50th and 90th percentiles of every hour ahead; the median is its point forecast and the 10th-90th range an 80% interval.
+`src/models/chronos_model.py` forecasts the same test windows with Chronos-2 (https://github.com/amazon-science/chronos-forecasting), a pretrained time-series model used zero-shot: it is not trained or tuned on this data. In one pass it gives the 10th, 50th and 90th percentiles of every hour ahead; the median is its point forecast and the 10th-90th range an 80% interval.
 
 - **Chronos-2** and **Chronos-2 small** (120M and 28M parameters): given the last 8192 hours (~341 days) of %CFE before the forecast start, and nothing else;
 - **Chronos-2 (7 days)**: the base model given only the 168 hours of history that the other models see, to show how much of its score comes from the longer history.
 
 Chronos-2 was released on 20 Oct 2025, so a test period after that date cannot have been in its training data.
 
-`chronos_weather`, in the same file, gives Chronos-2 the five GFS variables of `weather` as covariates: over the context, each day's own run at leads 0-23; for the 168 hours ahead, the 00 UTC run of the start day (the same run as XGBoost + weather). It scores Chronos-2 with and without the weather against XGBoost with and without it.
-
-**Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. `chronos_weather` therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
-
-```bash
-python src/main.py baseline --save-forecasts
-python src/main.py chronos
-
-python src/main.py weather --save-forecasts
-python src/main.py chronos_weather
-```
+**Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. The run therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
 
 The model weights are downloaded from Hugging Face on the first run. The models run on the GPU when there is one (CUDA, or MPS on Apple silicon). The context length and batch size are in `configs/chronos.json`.
 
-**Output:** tables in the terminal. In `results/cfe_7day_chronos/` and `results/cfe_7day_chronos_weather/`:
-- `scores_by_day.csv`, and `quantile_scores_by_day.csv` for every model with quantiles (pinball loss, coverage and width of the 80% interval);
-- `all_regions_mae.png` and, for `SPECIAL_REGION`, `<REGION>_example_forecast.png` and `<REGION>_error_by_hour.png`;
-- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`.
+## Output
+
+Every run prints its tables in the terminal and saves in its results folder:
+- `scores_by_day.csv`: MAE, RMSE and bias for each region, model and forecast day;
+- `quantile_scores_by_day.csv`, if a model has quantiles: the pinball loss of each quantile and the coverage and width of the 80% interval;
+- `all_regions_mae.png`: the error of every region;
+- for one region (`SPECIAL_REGION` in `src/utils/settings.py`, if it is among those scored): `<REGION>_example_forecast.png`, an example forecast on the region's local time, and `<REGION>_error_by_hour.png`, the error by hour ahead;
+- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model, plus the 10th and 90th percentiles of the models with quantiles.
+
+Unless you use `--no-weather`, also:
+- `mae_by_hour_of_day.csv` and `all_regions_error_by_hour_of_day.png`: the error by the local hour of day of the target, all 7 forecast days together. Time zones are those in `data_collection.py`, except MISO, which is shown in Central time;
+- for `xgboost` and `lightgbm`, `<REGION>_weather_importance.csv` for `SPECIAL_REGION`: each weather feature's share of the total gain;
+- for `xgboost` and `lightgbm`, in `by_region/`: `<REGION>_error_by_hour.png` and `<REGION>_error_by_hour_of_day.png` for every region, instead of the one `<REGION>_error_by_hour.png` above.
