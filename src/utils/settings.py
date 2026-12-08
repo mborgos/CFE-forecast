@@ -1,4 +1,4 @@
-"""Settings shared by every baseline, the names of the models, and small helpers for local times, messages and tables."""
+"""Settings shared by every model, the names of the models, and small helpers for local times, messages and tables."""
 import json
 from pathlib import Path
 from typing import Any
@@ -30,23 +30,25 @@ INTERVAL = round((QUANTILES[-1] - QUANTILES[0]) * 100)    # % of actuals the low
 
 ROOT = Path(__file__).resolve().parents[2]     # the repository
 CONFIG_DIR = ROOT / "configs"       # hyperparameters, one JSON file per model family
-RESULTS_DIR = ROOT / "results"      # each baseline writes to its own folder here
+RESULTS_DIR = ROOT / "results"      # each run writes to its own folder here
 
 # Names of the models, in every table, figure and saved forecast
 LAST_DAY, MEAN_7D = "last day", "7-day mean"
-XGB, XGB_WX = "XGBoost", "XGBoost + weather"
-LGB, LGB_Q = "LightGBM", "LightGBM quantile"
+NAIVE = [LAST_DAY, MEAN_7D]         # the naive baselines, models/naive.py
+XGB, LGB, LGB_Q = "XGBoost", "LightGBM", "LightGBM quantile"
 CHRONOS, CHRONOS_SMALL, CHRONOS_7D = "Chronos-2", "Chronos-2 small", "Chronos-2 (7 days)"
-CHRONOS_WX = "Chronos-2 + weather"
+WEATHER = " + weather"              # suffix for the model that is also given the GFS weather
+XGB_WX, LGB_WX, LGB_Q_WX, CHRONOS_WX = XGB + WEATHER, LGB + WEATHER, LGB_Q + WEATHER, CHRONOS + WEATHER
 CALIBRATED = " (calibrated)"        # suffix for a model's calibrated intervals
 
 def load_config(name: str) -> dict[str, Any]:
     """The hyperparameters in configs/<name>.json."""
     return json.loads((CONFIG_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
-def results_dir(baseline: str) -> Path:
-    """Where main.py writes the results of a baseline, e.g. results/cfe_7day_weather."""
-    return RESULTS_DIR / f"cfe_7day_{baseline}"
+def results_dir(run_name: str) -> Path:
+    """Where main.py writes the results of a run. run_name: the model group, with _weather unless it is run with
+    --no-weather, e.g. results/cfe_7day_xgboost_weather and results/cfe_7day_xgboost."""
+    return RESULTS_DIR / f"cfe_7day_{run_name}"
 
 
 # --- Local time -------------------------------------------------------------------------------
