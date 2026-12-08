@@ -1,4 +1,5 @@
 {
+  "predict_difference": false,
   "max_trees": 3000,
   "patience": 50,
   "params": {
