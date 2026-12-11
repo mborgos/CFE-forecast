@@ -69,7 +69,7 @@ def load_inputs(region: str, settings: argparse.Namespace) -> RegionInputs:
     cfe = utils.load_region(region, settings.start, settings.end)
     gfs = utils.load_weather(region) if settings.weather else None
     if gfs is not None and gfs.missing_runs:
-        print(f"    GFS run missing from the download, treated as missing: {', '.join(gfs.missing_runs)}")
+        print(f"GFS run missing from the download, treated as missing: {', '.join(gfs.missing_runs)}")
     return RegionInputs(region, cfe, gfs, *utils.make_windows(cfe))
 
 def find_saved_models(compare_with: list[str], new_models: list[str], regions: list[str]) -> dict[str, list[str]]:
@@ -132,8 +132,7 @@ def report_runs(run_name: str, weather: bool, runs: dict[str, Run], new_models: 
     mean_cfe = {region: run.inputs.actual.mean() for region, run in runs.items()}
     results = reports.Results(new_models, saved_models, scores, quantile_scores, mean_cfe, details)
     by_hour = {region: utils.error_by_hour_of_day(run, all_models) for region, run in runs.items()} if weather else {}
-    reports.REPORTS[run_name](results)
-    print()
+    reports.report(results)
     reports.save_tables(results, by_hour, results_dir(run_name))
     plots.save_figures(run_name, runs, all_models, results.summary([]), by_hour, results_dir(run_name))
 
@@ -147,8 +146,6 @@ def main(argv=None):
     regions = utils.find_regions(settings.regions, weather=settings.weather)
     print(f"{run_name}: {', '.join(new_models)}\n{len(regions)} regions: {', '.join(regions)}", flush=True)
     saved_models = find_saved_models([other + suffix for other in group.compare_with], new_models, regions)
-    print()
-
     runs, details = forecast_regions(settings, run_name, regions, new_models, saved_models)
     report_runs(run_name, settings.weather, runs, new_models, [m for models in saved_models.values() for m in models], details)
 
