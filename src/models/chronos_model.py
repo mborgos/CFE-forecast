@@ -68,7 +68,6 @@ def chronos_forecast_progress(pipeline: Chronos2Pipeline, context: list[np.ndarr
         out.append(chronos_forecast(pipeline, context[i:i + chunk]))
         print(f"\r    {label}: {min(i + chunk, len(context))}/{len(context)} forecasts, {time.time() - t0:.0f}s",
               end="", flush=True)
-    print()
     return np.concatenate(out)
 
 
@@ -89,21 +88,6 @@ def weather_inputs(weather: Weather, starts: pd.DatetimeIndex, context: list[np.
              "past_covariates": {v: past[i, hours - len(target):, j] for j, v in enumerate(VARIABLES)},
              "future_covariates": {v: future[i, :, j] for j, v in enumerate(VARIABLES)}}
             for i, target in enumerate(context)]
-
-def chronos_quantiles(pipeline, cfe: pd.Series, weather: Weather, starts: pd.DatetimeIndex, context_hours: int,
-                      models: list[str], period: str) -> dict[str, np.ndarray]:
-    """The forecasts of the chosen models, CHRONOS or CHRONOS_WX: {model: (forecast, hour ahead, quantile)}."""
-    # With the weather a forecast is 6 series, so a batch holds ~10 forecasts: as fast on an M4, far less memory
-    context = contexts(cfe, starts, context_hours)
-    quantiles = {}
-    for name in models:
-        inputs = context
-        if name == CHRONOS_WX:
-            print(f"    {period:10} preparing weather covariates...", flush=True)
-            inputs = weather_inputs(weather, starts, context)
-        quantiles[name] = chronos_forecast_progress(pipeline, inputs, f"{period:10} {name}")
-    return quantiles
-
 
 # --- Calibrated intervals -----------------------------------------------------------------------
 # - Why: the past covariates are near-observed weather, the future ones forecasts up to 7 days ahead.
@@ -129,39 +113,31 @@ def calibrate_quantiles(cal_actual: np.ndarray, cal_quantiles: np.ndarray, quant
 
 
 # --- Forecasts of one region --------------------------------------------------------------------
-def predict_lags(inputs: RegionInputs, models: list[str]) -> Prediction:
-    """The test windows forecast by the chosen models: CHRONOS, CHRONOS_SMALL or CHRONOS_7D, which is CHRONOS given only
-    the 7 days of history."""
-    quantiles, short = {}, []
-    for name in models:
-        if name == CHRONOS_7D:
-            pipeline, _ = load_chronos(CHRONOS)
-            quantiles[name] = chronos_forecast_progress(pipeline, list(inputs.history.astype(np.float32)), name)
-            continue
-        pipeline, context_hours = load_chronos(name)
-        context = contexts(inputs.cfe, inputs.starts, context_hours)
-        quantiles[name] = chronos_forecast_progress(pipeline, context, name)
-        shortest = min(len(c) for c in context)
-        if shortest < context_hours:
-            short.append(f"{name} context only {shortest} h for the first forecast")
-    forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
-    return Prediction(forecasts, quantiles, note=", ".join(short))
-
-def predict_weather(inputs: RegionInputs, models: list[str]) -> Prediction:
-    """The test windows forecast by the chosen models, CHRONOS or CHRONOS_WX, with raw and calibrated quantiles."""
-    cfe, weather = inputs.cfe, inputs.weather
-    assert weather is not None
-    pipeline, context_hours = load_chronos(CHRONOS)
-    val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
-    val_starts, _, val_actual = utils.make_windows(cfe, val_start, test_start)
-    quantiles = chronos_quantiles(pipeline, cfe, weather, inputs.starts, context_hours, models, "test")
-    val_quantiles = chronos_quantiles(pipeline, cfe, weather, val_starts, context_hours, models, "validation")
-    forecasts = {name: q[..., MEDIAN] for name, q in quantiles.items()}
-    for name in forecasts:
-        quantiles[name + CALIBRATED] = calibrate_quantiles(val_actual, val_quantiles[name], quantiles[name])
-    uncovered = utils.share_without_weather(weather, val_starts)
-    return Prediction(forecasts, quantiles, note=f"{len(val_starts)} validation forecasts"
-                      + (f", no weather for {uncovered:.1f}% of validation hours" if uncovered else ""))
-
 def predict(inputs: RegionInputs, models: list[str]) -> Prediction:
-    return predict_lags(inputs, models) if inputs.weather is None else predict_weather(inputs, models)
+    cfe, weather, notes = inputs.cfe, inputs.weather, []
+
+    def forecast(name: str, starts: pd.DatetimeIndex, history: np.ndarray, period: str) -> np.ndarray:
+        label = f"{period:10} {name}"
+        if name == CHRONOS_7D:
+            return chronos_forecast_progress(load_chronos(CHRONOS)[0], list(history.astype(np.float32)), label)
+        pipeline, context_hours = load_chronos(name if name in SIZES else CHRONOS)
+        context = contexts(cfe, starts, context_hours)
+        if period == "test" and (shortest := min(len(c) for c in context)) < context_hours:
+            notes.append(f"{name} context only {shortest} h for the first forecast")
+        if name == CHRONOS_WX:
+            print(f"{label}: preparing weather covariates...", flush=True)
+            context = weather_inputs(weather, starts, context)
+        return chronos_forecast_progress(pipeline, context, label)
+
+    quantiles = {name: forecast(name, inputs.starts, inputs.history, "test") for name in models}
+    if weather is not None:
+        val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))
+        val_starts, val_history, val_actual = utils.make_windows(cfe, val_start, test_start)
+        for name in models:
+            val_quantiles = forecast(name, val_starts, val_history, "validation")
+            quantiles[name + CALIBRATED] = calibrate_quantiles(val_actual, val_quantiles, quantiles[name])
+        notes.append(f"{len(val_starts)} validation forecasts")
+        if uncovered := utils.share_without_weather(weather, val_starts):
+            notes.append(f"no weather for {uncovered:.1f}% of validation hours")
+    forecasts = {name: quantiles[name][..., MEDIAN] for name in models}
+    return Prediction(forecasts, quantiles, note=", ".join(notes))

@@ -225,7 +225,7 @@ def save_figures(run_name: str, runs: dict[str, Run], models: list[str], summary
     for region, run in runs.items():
         if figures.every_region:
             save_figure(plot_error_by_hour(run, shown(figures.hour_ahead)), out_dir / "by_region" / f"{region}_error_by_hour.png")
-            save_figure(plot_error_by_hour_of_day(region, by_hour[region].loc[shown(figures.hour_ahead)], len(run.inputs.starts)),
+            save_figure(plot_error_by_hour_of_day(region, by_hour[region].loc[shown(figures.hour_of_day)], len(run.inputs.starts)),
                         out_dir / "by_region" / f"{region}_error_by_hour_of_day.png")
         elif region == SPECIAL_REGION:
             save_figure(plot_error_by_hour(run, shown(figures.hour_ahead)), out_dir / f"{region}_error_by_hour.png")

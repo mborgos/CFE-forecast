@@ -58,19 +58,16 @@ def data_dir() -> Path:
 
 
 # --- The %CFE series --------------------------------------------------------------------------
-def load_cfe(region: str, cfe_sources: list[str] = CFE_SOURCES, start: str | None = None, end: str | None = None):
-    """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes:
-    every hour present, no gaps and no negative generation. An hour with no generation at all takes the
-    previous hour's value. start and end (dates such as "2024-01-01", end included) keep only that period."""
+def load_region(region: str, start: str | None = None, end: str | None = None) -> pd.Series:
+    """Hourly %CFE of a region, from the <region>_lifecycle_emissions.csv that data_collection.py writes: every hour
+    present, no gaps and no negative generation. An hour with no generation at all takes the previous hour's value.
+    start and end (dates such as "2024-01-01", end included) keep only that period. Stops with a clear message if the
+    period is empty or too short to train on."""
     df = pd.read_csv(electricity_file(data_dir(), region), index_col=0, parse_dates=["UTC time"])
     gen = df.set_index("UTC time").drop(columns="carbon_intensity")
     total = gen.sum(axis=1).replace(0, np.nan)
-    cfe = gen[[c for c in gen.columns if c in cfe_sources]].sum(axis=1) / total * 100
-    return cfe.ffill().rename("cfe").loc[start:end]
-
-def load_region(region: str, start: str | None = None, end: str | None = None) -> pd.Series:
-    """load_cfe, stopping with a clear message if the period is empty or too short to train on."""
-    cfe = load_cfe(region, start=start, end=end)
+    cfe = gen[[c for c in gen.columns if c in CFE_SOURCES]].sum(axis=1) / total * 100
+    cfe = cfe.ffill().rename("cfe").loc[start:end]
     if cfe.empty:
         raise SystemExit(f"{region}: no data between {start or 'the start'} and {end or 'the end'}.")
     val_start, _, _ = split_dates(cast(pd.DatetimeIndex, cfe.index))
