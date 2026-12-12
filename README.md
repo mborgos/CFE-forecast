@@ -61,14 +61,15 @@ The scripts, `data_collection.py` included, are in `src/`, run as `python src/<s
 `src/cfe_7day_baseline.py --wandb` logs the run to the team project [`MIMUW_TEAMPROJECT/cfe-forecast`](https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast) (the other scripts do not take `--wandb` yet). Once per machine, after `pip install -r requirements.txt`, run `wandb login` and paste the API key it asks for. Then, for example:
 
 ```bash
-python src/cfe_7day_baseline.py --regions CISO DE --wandb --wandb-notes "LightGBM with num_leaves 31"
+python src/cfe_7day_baseline.py --regions CISO DE --wandb --wandb-name "LightGBM num_leaves 31" --wandb-notes "fewer leaves against overfitting"
 ```
 
 A run holds:
-- **setup:** the command-line settings, the shared constants of `src/utils.py`, the model parameters, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
-- **data:** the `data/regions` table: for each region the hours in the training, validation and test periods, the number of test forecasts, and the trees early stopping chose;
-- **results:** `MAE/<model>`, `RMSE/<model>` and `bias/<model>` over the 7-day window, mean over regions (columns of the project's runs table, to sort and compare runs), the MAE of each region, and `scores_by_day.csv` as a table;
-- **figures:** the PNGs the run wrote to `results/cfe_7day_baseline/`, under `figures/` in the run's Charts tab.
+- **setup** (Overview tab, config): the command-line settings, the shared constants of `src/utils.py`, the model parameters, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
+- **data size:** the `data/regions` table, with for each region the hours in the training, validation and test periods, the number of test forecasts and the trees early stopping chose, and its totals in the config (`data.train_hours` etc., also columns of the project's runs table);
+- **figures:** `all_regions_mae`, `<SPECIAL_REGION>_example_forecast` and `<SPECIAL_REGION>_error_by_hour`, under `figures/` in the run's Charts tab.
+
+The scores themselves stay in the terminal and `results/`.
 
 To try things without filling the team project, set `WANDB_PROJECT=<your-own-project>`. Details are in `src/tracking.py`.
 
@@ -96,7 +97,7 @@ python src/cfe_7day_baseline.py
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--models xgboost lightgbm lightgbm-quantile`: the learned models to run (default: all three). 
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
-- `--wandb`, `--wandb-notes "what this run tries"`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)).
+- `--wandb`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)), with `--wandb-name "..."` to name it (default: the script, regions, period and models, e.g. `baseline · CISO, DE · XGBoost`) and `--wandb-notes "what this run tries"`.
 
 The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are constants at the top of `src/utils.py`, shared by every script; the model parameters are at the top of `src/cfe_7day_baseline.py`.
 
