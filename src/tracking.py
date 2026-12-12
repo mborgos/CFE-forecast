@@ -1,0 +1,104 @@
+"""Logging a run to Weights & Biases, with --wandb: its setup, how much data each region had, and its scores.
+Without --wandb, wandb is not even imported. So far only cfe_7day_baseline.py takes --wandb.
+
+Runs go to the team's project ENTITY/PROJECT, at https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast,
+one W&B run per script call, its job type the script's name. Once per machine: `wandb login`, with the API
+key it asks for.
+WANDB_ENTITY and WANDB_PROJECT override the defaults (e.g. a project of your own for trying things out);
+WANDB_MODE=offline keeps the run in wandb/ on disk, to upload later with `wandb sync`.
+
+What a run holds:
+- config: the command-line settings with the regions actually scored, the settings shared in utils.py, the
+  script's own parameters and the revision of the Hugging Face dataset it read. W&B adds the git commit;
+- data/regions: one row per region: the first and last hour of %CFE used, the hours in the training,
+  validation and test periods, the number of test forecasts, and the columns the script adds;
+- summary: data/<total> over the regions; <metric>/<model>, the score over the 7-day window, mean over the
+  regions; MAE_by_region/<region>/<model>;
+- scores_by_day: the script's scores_by_day.csv as a table;
+- figures/<name>: the figures the script wrote to its results folder during the run.
+"""
+import argparse
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+import utils
+
+ENTITY = "MIMUW_TEAMPROJECT"        # the team on W&B
+PROJECT = "cfe-forecast"
+SHARED = ["CFE_SOURCES", "HORIZON_DAYS", "HISTORY_DAYS", "START_HOUR", "TEST_MONTHS", "VAL_MONTHS", "QUANTILES", "SPECIAL_REGION"]
+DATA_TOTALS = ["train_hours", "validation_hours", "test_hours", "test_forecasts"]
+
+
+def add_options(parser: argparse.ArgumentParser):
+    """--wandb and --wandb-notes, for a script that makes a Tracker."""
+    parser.add_argument("--wandb", action="store_true", help="log the run to the team's Weights & Biases project (see src/tracking.py)")
+    parser.add_argument("--wandb-notes", metavar="TEXT", help="with --wandb: what this run tries, shown with the run on W&B")
+
+
+class Tracker:
+    """Made at the start of a script's main, told about each region, and finished at the end. Does nothing without
+    --wandb. out_dir: the script's results folder, named after the script. params: the script's own settings."""
+
+    def __init__(self, settings: argparse.Namespace, out_dir: Path, regions: list[str], params: dict[str, Any] | None = None):
+        self.out_dir, self.started, self.rows, self.run = out_dir, time.time(), [], None
+        if not settings.wandb:
+            return
+        import wandb
+        config = ({k: v for k, v in vars(settings).items() if not k.startswith("wandb")} | {"regions": regions}
+                  | {name.lower(): getattr(utils, name) for name in SHARED}
+                  | {"data_revision": utils.GET_DATA_DIR().name} | (params or {}))
+        self.run = wandb.init(entity=os.environ.get("WANDB_ENTITY", ENTITY), project=os.environ.get("WANDB_PROJECT", PROJECT),
+                              job_type=out_dir.name, notes=settings.wandb_notes, config=config,
+                              dir=os.environ.get("WANDB_DIR", utils.ROOT))
+
+    def region(self, region: str, cfe: pd.Series, test_forecasts: int, **extra):
+        """Records how much data a region had. extra: more columns for its row, such as the trees chosen."""
+        if self.run is None:
+            return
+        index = cfe.index
+        val_start, test_start, test_end = utils.split_dates(index)
+        self.rows.append({"region": region, "first_hour": str(index[0]), "last_hour": str(index[-1]),
+                          "train_hours": int((index < val_start).sum()),
+                          "validation_hours": int(((index >= val_start) & (index < test_start)).sum()),
+                          "test_hours": int(((index >= test_start) & (index < test_end)).sum()),
+                          "test_forecasts": test_forecasts} | extra)
+
+    def written(self, path: Path) -> bool:
+        """Whether the script wrote path during this run, and not an earlier run."""
+        return path.exists() and path.stat().st_mtime >= self.started
+
+    def finish(self):
+        """Logs the data table, the scores the script wrote to out_dir/scores_by_day.csv and the figures it wrote
+        to out_dir, then ends the run."""
+        if self.run is None:
+            return
+        import wandb
+        logged: dict[str, Any] = {}
+        if self.rows:
+            data = pd.DataFrame(self.rows)
+            logged["data/regions"] = wandb.Table(dataframe=data)
+            self.run.summary.update({"data/regions_scored": len(data)} | {f"data/{c}": int(data[c].sum()) for c in DATA_TOTALS})
+        if self.written(scores := self.out_dir / "scores_by_day.csv"):
+            table = pd.read_csv(scores)
+            logged["scores_by_day"] = wandb.Table(dataframe=table)
+            self.run.summary.update(score_summary(table))
+        for figure in sorted(self.out_dir.rglob("*.png")):
+            if self.written(figure):
+                logged[f"figures/{figure.relative_to(self.out_dir).with_suffix('').as_posix()}"] = wandb.Image(str(figure))
+        self.run.log(logged)
+        self.run.finish()
+
+
+def score_summary(scores: pd.DataFrame) -> dict[str, Any]:
+    """scores_by_day.csv as summary values: each metric of each model over the 7-day window, mean over the
+    regions, and the MAE of each region and model."""
+    window = scores.set_index(["region", "model", "metric"])["all"]
+    summary: dict[str, Any] = {f"{metric}/{model}": value
+                               for (metric, model), value in window.groupby(["metric", "model"], sort=False).mean().items()}
+    mae = window.xs("MAE", level="metric").unstack("model")
+    summary["MAE_by_region"] = {region: row.dropna().to_dict() for region, row in mae.iterrows()}
+    return summary
