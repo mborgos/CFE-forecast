@@ -1,5 +1,5 @@
 """Logging a run to Weights & Biases, with --wandb: its setup, how much data it used, and its main figures.
-Without --wandb, wandb is not even imported. So far only cfe_7day_baseline.py takes --wandb.
+Without --wandb, wandb is not even imported. Taken by every forecasting script (cfe_7day_*.py).
 
 Runs go to the team's project ENTITY/PROJECT, at https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast,
 one W&B run per script call, its job type the script's name. Once per machine: `wandb login`, with the API
