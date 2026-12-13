@@ -1,21 +1,6 @@
 """Logging a run to Weights & Biases, with --wandb: its setup, how much data it used, and its main figures.
-Without --wandb, wandb is not even imported. Taken by every forecasting script (cfe_7day_*.py).
 
 Runs go to the team's project ENTITY/PROJECT, at https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast,
-one W&B run per script call, its job type the script's name. Once per machine: `wandb login`, with the API
-key it asks for.
-WANDB_ENTITY and WANDB_PROJECT override the defaults (e.g. a project of your own for trying things out);
-WANDB_MODE=offline keeps the run in wandb/ on disk, to upload later with `wandb sync`.
-
-What a run holds:
-- config (training setup): the command-line settings with the regions actually scored, the settings shared in
-  utils.py, the script's own parameters and the revision of the Hugging Face dataset it read; data.<total>, the
-  totals of the data table below. W&B adds the git commit;
-- data/regions (data size): one row per region: the first and last hour of %CFE used, the hours in the training,
-  validation and test periods, the number of test forecasts, and the columns the script adds;
-- figures/<name>: the figures the script wrote to the top of its results folder during the run.
-Nothing else is logged as a metric: W&B gives every numeric metric a chart panel, which stays empty for a value
-logged once, so the totals go in the config, which gets no panels.
 """
 import argparse
 import os
@@ -24,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
+import wandb
 
 import utils
 
@@ -48,7 +34,6 @@ class Tracker:
         self.out_dir, self.started, self.rows, self.run = out_dir, time.time(), [], None
         if not settings.wandb:
             return
-        import wandb
         config = ({k: v for k, v in vars(settings).items() if not k.startswith("wandb")} | {"regions": regions}
                   | {name.lower(): getattr(utils, name) for name in SHARED}
                   | {"data_revision": utils.GET_DATA_DIR().name} | (params or {}))
@@ -77,7 +62,6 @@ class Tracker:
         """Logs the data table and totals and the figures the script wrote to the top of out_dir, then ends the run."""
         if self.run is None:
             return
-        import wandb
         logged: dict[str, Any] = {}
         if self.rows:
             data = pd.DataFrame(self.rows)
