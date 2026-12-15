@@ -85,6 +85,7 @@ Options:
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
 - `--data auto|local|hf`: where the data comes from, see below (default: `auto`).
+- `--wandb`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)), with `--wandb-name "..."` to name it (default: the group, regions, period and models, e.g. `xgboost_weather · CISO, DE · XGBoost + XGBoost + weather`) and `--wandb-notes "what this run tries"`.
 
 The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7day_<group>/` with `--no-weather`.
 
@@ -95,6 +96,23 @@ The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7d
 To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `REPORTS` in `reports.py` and `FIGURES` in `plots.py`.
 
 The last 6 months of the data are the test period and the 6 months before are for validation, so each region needs well over a year of data.
+
+### Experiment tracking (Weights & Biases)
+
+Every group takes `--wandb`, which logs the run to the team project [`MIMUW_TEAMPROJECT/cfe-forecast`](https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast). Once per machine, after `pip install -r requirements.txt`, run `wandb login` and paste the API key it asks for. Then, for example:
+
+```bash
+python src/main.py lightgbm --regions CISO DE --wandb --wandb-name "LightGBM num_leaves 31" --wandb-notes "fewer leaves against overfitting"
+```
+
+A run holds:
+- **setup** (Overview tab, config): the command-line settings, the shared constants of `src/utils/settings.py`, the group's hyperparameters from `configs/`, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
+- **data size:** the `data/regions` table, with for each region the hours in the training, validation and test periods, the number of test forecasts and the model's note from the progress line (e.g. the trees early stopping chose), plus the missing GFS runs and the % of test hours without weather when the weather is used; and its totals in the config (`data.train_hours` etc., also columns of the project's runs table);
+- **figures:** the PNGs at the top of the run's results folder, under `figures/` in the run's Charts tab (not the per-region charts in `by_region/`).
+
+The scores themselves stay in the terminal and `results/`.
+
+To try things without filling the team project, set `WANDB_PROJECT=<your-own-project>`. Details are in `src/tracking.py`.
 
 ## Naive baselines
 

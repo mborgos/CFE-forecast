@@ -9,6 +9,7 @@ from typing import cast
 import pandas as pd
 import plots
 import reports
+import tracking
 import utils
 from models import naive
 from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, XGB,
@@ -58,6 +59,7 @@ def parse_settings(argv=None) -> argparse.Namespace:
         command.add_argument("--data", choices=["auto", "local", "hf"], default="auto",
                              help="local: the data/ folder; hf: the Hugging Face dataset; "
                                   "auto (default): data/ if it has what the run needs, otherwise hf")
+        tracking.add_options(command)
     settings = parser.parse_args(argv)
     if settings.start and settings.end and pd.Timestamp(settings.start) > pd.Timestamp(settings.end):
         parser.error("--start must not be after --end")
@@ -97,7 +99,7 @@ def progress_line(inputs: RegionInputs, prediction: Prediction) -> str:
     return ", ".join(parts + ([prediction.note] if prediction.note else []))
 
 def forecast_regions(settings: argparse.Namespace, run_name: str, regions: list[str], new_models: list[str],
-                     saved_models: dict[str, list[str]]) -> tuple[dict[str, Run], pd.DataFrame | None]:
+                     saved_models: dict[str, list[str]], tracker: tracking.Tracker) -> tuple[dict[str, Run], pd.DataFrame | None]:
     """The forecasts of every region, and Prediction.details of SPECIAL_REGION.
     new_models: the models to run now; saved_models: the models whose forecasts are loaded, by the run that saved them."""
     # Only the file of this group is imported: on macOS, XGBoost and LightGBM crash when loaded together with the torch that
@@ -119,6 +121,10 @@ def forecast_regions(settings: argparse.Namespace, run_name: str, regions: list[
             details = new.details
         if settings.save_forecasts:                     # now, so that an interrupted run keeps the regions it finished
             utils.save_forecasts(run_name, runs[region])
+        weather = {} if inputs.weather is None else dict(
+            missing_gfs_runs=len(inputs.weather.missing_runs),
+            test_hours_without_weather_pct=round(utils.share_without_weather(inputs.weather, inputs.starts), 2))
+        tracker.region(region, inputs.cfe, len(inputs.starts), note=new.note, **weather, seconds=round(time.time() - region_start))
         elapsed = time.time() - run_start
         print(f"    {progress_line(inputs, new)}, {time.time() - region_start:.0f}s | total {elapsed / 60:.1f} min, "
               f"~{elapsed / number * (len(regions) - number) / 60:.1f} min left", flush=True)
@@ -145,9 +151,12 @@ def main(argv=None):
     utils.use_data(settings.data, settings.regions, settings.weather)
     regions = utils.find_regions(settings.regions, weather=settings.weather)
     print(f"{run_name}: {', '.join(new_models)}\n{len(regions)} regions: {', '.join(regions)}", flush=True)
+    tracker = tracking.Tracker(settings, results_dir(run_name), regions, new_models,
+                               params={settings.group: utils.load_config(settings.group)})
     saved_models = find_saved_models([other + suffix for other in group.compare_with], new_models, regions)
-    runs, details = forecast_regions(settings, run_name, regions, new_models, saved_models)
+    runs, details = forecast_regions(settings, run_name, regions, new_models, saved_models, tracker)
     report_runs(run_name, settings.weather, runs, new_models, [m for models in saved_models.values() for m in models], details)
+    tracker.finish()
 
 if __name__ == "__main__":
     main()
