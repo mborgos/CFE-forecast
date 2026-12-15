@@ -15,8 +15,9 @@ import pandas as pd
 from typing import cast
 
 import plots
+import tracking
 import utils
-from cfe_7day_baseline import FeatureFn, fit_xgb, make_features, xgb_forecast
+from cfe_7day_baseline import MAX_TREES, PATIENCE, XGB_PARAMS, FeatureFn, fit_xgb, make_features, xgb_forecast
 from utils import HISTORY_HOURS, HORIZON_HOURS, NAIVE, SPECIAL_REGION, WEATHER_COLUMNS, Weather, show
 
 OUT_DIR = utils.RESULTS_DIR / "cfe_7day_weather"
@@ -84,6 +85,7 @@ def weather_importance(models) -> pd.DataFrame:
 def parse_settings(argv=None):
     p = utils.settings_parser("XGBoost on %CFE lags against XGBoost on lags plus GFS weather forecasts.",
                               regions="every region with electricity and weather data")
+    tracking.add_options(p)
     return utils.parse_settings(p, argv)
 
 def report(scores: dict[str, pd.DataFrame], mean_cfe: dict[str, float], by_hour: dict[str, pd.DataFrame]):
@@ -122,6 +124,8 @@ def report(scores: dict[str, pd.DataFrame], mean_cfe: dict[str, float], by_hour:
 def main(argv=None):
     settings = parse_settings(argv)
     regions = utils.find_regions(settings.regions, weather=True)
+    tracker = tracking.Tracker(settings, OUT_DIR, regions, params=dict(xgb=XGB_PARAMS, max_trees=MAX_TREES, patience=PATIENCE,
+                                                                       weather_features=WEATHER_FEATURE_NAMES))
     plots.setup()
     if settings.save_forecasts:
         (OUT_DIR / "forecasts").mkdir(parents=True, exist_ok=True)
@@ -159,6 +163,8 @@ def main(argv=None):
         trees = ", ".join(f"{name} {[m.n_estimators for m in ms.values()]}" for name, ms in ((LAGS, lag_models), (WEATHER, weather_models)))
         print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
               + (f"no weather for {uncovered:.1f}% of test hours, " if uncovered else "") + f"trees {trees}, {time.time() - t0:.0f}s")
+        tracker.region(region, cfe, len(starts), trees=trees, missing_gfs_runs=len(weather.missing_runs),
+                       test_hours_without_weather_pct=round(float(uncovered), 2), seconds=round(time.time() - t0))
         plots.save_figure(plots.plot_error_by_hour(region, actual, forecasts, starts), OUT_DIR / BY_REGION / f"{region}_error_by_hour.png")
         plots.save_figure(plots.plot_error_by_hour_of_day(region, by_hour[region], len(starts)), OUT_DIR / BY_REGION / f"{region}_error_by_hour_of_day.png")
         if region == SPECIAL_REGION:
@@ -168,6 +174,7 @@ def main(argv=None):
             utils.save_table(importance.round(2), OUT_DIR / f"{region}_weather_importance.csv")
 
     report(scores, mean_cfe, by_hour)
+    tracker.finish()
 
 if __name__ == "__main__":
     main()

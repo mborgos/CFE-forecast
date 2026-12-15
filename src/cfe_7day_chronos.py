@@ -16,6 +16,7 @@ import torch
 from chronos import Chronos2Pipeline
 
 import plots
+import tracking
 import utils
 from utils import HISTORY_HOURS, HORIZON_HOURS, INTERVAL, NAIVE, QUANTILES, SPECIAL_REGION, show
 
@@ -138,8 +139,9 @@ def report(runs: dict[str, Run], learned: list[str]):
     utils.save_table(all_q.round(4), OUT_DIR / "quantile_scores_by_day.csv")
 
 def main(argv=None):
-    settings = utils.parse_settings(utils.settings_parser(
-        "Chronos-2, zero-shot on the %CFE series, against the naive, XGBoost and LightGBM baselines."), argv)
+    parser = utils.settings_parser("Chronos-2, zero-shot on the %CFE series, against the naive, XGBoost and LightGBM baselines.")
+    tracking.add_options(parser)
+    settings = utils.parse_settings(parser, argv)
     regions = utils.find_regions(settings.regions)
     plots.setup()
     if settings.save_forecasts:
@@ -148,6 +150,8 @@ def main(argv=None):
     context_hours = {name: CONTEXT_HOURS or p.model_context_length for name, p in pipelines.items()}
     print(", ".join(f"{name} ({SIZES[name]}) on {p.model.device}, context {context_hours[name]} h" for name, p in pipelines.items())
           + f"; {CHRONOS_7D}: {SIZES[CHRONOS]}, context {HISTORY_HOURS} h")
+    tracker = tracking.Tracker(settings, OUT_DIR, regions, params=dict(chronos_models=SIZES, context_hours=context_hours | {CHRONOS_7D: HISTORY_HOURS},
+                                                                       batch_size=BATCH_SIZE))
 
     print(f"{len(regions)} regions: {', '.join(regions)}\n", flush=True)
     runs, t_start = {}, time.time()
@@ -183,6 +187,7 @@ def main(argv=None):
         print(f"    done: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, "
               + "".join(f"{s}, " for s in short)
               + f"{time.time() - t0:.0f}s | total {elapsed / 60:.1f} min, ~{eta / 60:.1f} min left\n", flush=True)
+        tracker.region(region, cfe, len(starts), saved_baselines=", ".join(learned), seconds=round(time.time() - t0))
 
     # Compare a learned baseline only if every region has its saved forecasts
     learned = [m for m in runs[regions[0]].forecasts if m not in NAIVE and m not in CHRONOS_MODELS
@@ -209,6 +214,7 @@ def main(argv=None):
             plots.save_figure(plots.plot_error_by_hour(region, run.actual, every, run.starts), OUT_DIR / f"{region}_error_by_hour.png")
 
     report(runs, learned)
+    tracker.finish()
 
 if __name__ == "__main__":
     main()

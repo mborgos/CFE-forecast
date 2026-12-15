@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 import plots
+import tracking
 import utils
 from cfe_7day_chronos import CHRONOS, SIZES, CONTEXT_HOURS, Run, chronos_forecast_progress, contexts, load_chronos, scores
 from utils import HORIZON_HOURS, INTERVAL, NAIVE, QUANTILES, SPECIAL_REGION, WEATHER_COLUMNS, Weather, show
@@ -107,9 +108,10 @@ def report(runs: dict[str, Run], models: list[str]):
     utils.save_table(all_q.round(4), OUT_DIR / "quantile_scores_by_day.csv")
 
 def main(argv=None):
-    settings = utils.parse_settings(utils.settings_parser(
-        "Chronos-2 with and without GFS weather covariates, against XGBoost with and without weather.",
-        regions="every region with electricity and weather data"), argv)
+    parser = utils.settings_parser("Chronos-2 with and without GFS weather covariates, against XGBoost with and without weather.",
+                                   regions="every region with electricity and weather data")
+    tracking.add_options(parser)
+    settings = utils.parse_settings(parser, argv)
     regions = utils.find_regions(settings.regions, weather=True)
     plots.setup()
     if settings.save_forecasts:
@@ -117,6 +119,8 @@ def main(argv=None):
     pipeline = load_chronos(SIZES[CHRONOS])
     context_hours = CONTEXT_HOURS or pipeline.model_context_length
     print(f"{CHRONOS} ({SIZES[CHRONOS]}) on {pipeline.model.device}, context {context_hours} h, covariates: {', '.join(VARIABLES)}")
+    tracker = tracking.Tracker(settings, OUT_DIR, regions, params=dict(chronos_model=SIZES[CHRONOS], context_hours=context_hours,
+                                                                       covariates=VARIABLES))
 
     print(f"{len(regions)} regions: {', '.join(regions)}\n", flush=True)
     runs, t_start = {}, time.time()
@@ -153,6 +157,9 @@ def main(argv=None):
         print(f"    done: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, "
               + "".join(f"no weather for {u:.1f}% of {period} hours, " for period, u in uncovered.items() if u)
               + f"{time.time() - t0:.0f}s | total {elapsed / 60:.1f} min, ~{eta / 60:.1f} min left\n", flush=True)
+        tracker.region(region, cfe, len(starts), validation_forecasts=len(val_starts), saved_baselines=", ".join(found),
+                       missing_gfs_runs=len(weather.missing_runs), test_hours_without_weather_pct=round(float(uncovered["test"]), 2),
+                       seconds=round(time.time() - t0))
 
     # Compare an XGBoost model only if every region has its saved forecasts
     xgb_models = [m for m in (LAGS, XGB_WX) if all(m in run.forecasts for run in runs.values())]
@@ -183,6 +190,7 @@ def main(argv=None):
                               OUT_DIR / f"{region}_error_by_hour.png")
 
     report(runs, models)
+    tracker.finish()
 
 if __name__ == "__main__":
     main()

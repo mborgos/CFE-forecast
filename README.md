@@ -56,6 +56,23 @@ The scripts, `data_collection.py` included, are in `src/`, run as `python src/<s
 - `src/utils.py`: the settings every script uses (forecast horizon, test and validation months, quantiles, `SPECIAL_REGION`), loading the %CFE series and the GFS weather (with the repairs below) and lining the weather up with each forecast, the forecast windows, the naive baselines, the scores and the calibration of quantile forecasts, saving and reading back forecasts, and the command-line and output helpers;
 - `src/plots.py`: the figure style, one fixed colour per model, and the charts the scripts share.
 
+### Experiment tracking (Weights & Biases)
+
+Every forecasting script (`src/cfe_7day_*.py`) takes `--wandb`, which logs the run to the team project [`MIMUW_TEAMPROJECT/cfe-forecast`](https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast). Once per machine, after `pip install -r requirements.txt`, run `wandb login` and paste the API key it asks for. Then, for example:
+
+```bash
+python src/cfe_7day_baseline.py --regions CISO DE --wandb --wandb-name "LightGBM num_leaves 31" --wandb-notes "fewer leaves against overfitting"
+```
+
+A run holds:
+- **setup** (Overview tab, config): the command-line settings, the shared constants of `src/utils.py`, the model parameters, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
+- **data size:** the `data/regions` table, with for each region the hours in the training, validation and test periods, the number of test forecasts and the trees early stopping chose (the weather script adds the missing GFS runs and the % of test hours without weather), and its totals in the config (`data.train_hours` etc., also columns of the project's runs table);
+- **figures:** the PNGs at the top of the script's results folder, under `figures/` in the run's Charts tab: for the baseline `all_regions_mae`, `<SPECIAL_REGION>_example_forecast` and `<SPECIAL_REGION>_error_by_hour`; for the weather script `all_regions_mae`, `all_regions_error_by_hour_of_day` and `<SPECIAL_REGION>_example_forecast` (not the per-region charts in `by_region/`); for the Chronos scripts the same kind of overview charts and the `<SPECIAL_REGION>` example and error by hour.
+
+The scores themselves stay in the terminal and `results/`.
+
+To try things without filling the team project, set `WANDB_PROJECT=<your-own-project>`. Details are in `src/tracking.py`.
+
 ## 7-day baseline
 
 `src/cfe_7day_baseline.py` sets the bar for 7-day forecasts of the carbon-free energy share (%CFE). It reads the `<REGION>_lifecycle_emissions.csv` files that `data_collection.py electricity` writes to `data/`, and scores every region it finds. It does not use the weather.
@@ -80,6 +97,7 @@ python src/cfe_7day_baseline.py
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--models xgboost lightgbm lightgbm-quantile`: the learned models to run (default: all three). 
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
+- `--wandb`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)), with `--wandb-name "..."` to name it (default: the script, regions, period and models, e.g. `baseline · CISO, DE · XGBoost`) and `--wandb-notes "what this run tries"`.
 
 The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are constants at the top of `src/utils.py`, shared by every script; the model parameters are at the top of `src/cfe_7day_baseline.py`.
 
@@ -109,7 +127,7 @@ It reads `weather_data/<REGION>_aggregated_weather_data.csv`, whose timestamps a
 
 ```bash
 python src/cfe_7day_weather.py                       # every region with electricity and weather data
-python src/cfe_7day_weather.py --regions CISO DE     # --start, --end and --save-forecasts as in the baseline
+python src/cfe_7day_weather.py --regions CISO DE     # --start, --end, --save-forecasts and --wandb as in the baseline
 ```
 
 **Output:** tables in the terminal. In `results/cfe_7day_weather/`:
@@ -140,7 +158,7 @@ Neither script imports LightGBM or XGBoost: on macOS their OpenMP runtime clashe
 
 ```bash
 python src/cfe_7day_baseline.py --save-forecasts
-python src/cfe_7day_chronos.py                       # --regions, --start, --end and --save-forecasts as in the baseline
+python src/cfe_7day_chronos.py                       # --regions, --start, --end, --save-forecasts and --wandb as in the baseline
 
 python src/cfe_7day_weather.py --save-forecasts
 python src/cfe_7day_chronos_weather.py

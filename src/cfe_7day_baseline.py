@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import plots
+import tracking
 import utils
 from utils import DAY_LABELS, HORIZON_DAYS, HISTORY_DAYS, HORIZON_HOURS, NAIVE, QUANTILES, SPECIAL_REGION, show
 
@@ -151,6 +152,7 @@ def parse_settings(argv=None):
     """Command-line settings: which regions to score, which period of their data to use, and which learned models to run."""
     p = utils.settings_parser("Naive, XGBoost and LightGBM baselines for forecasting hourly %CFE.")
     p.add_argument("--models", nargs="+", choices=list(CLI_NAMES), metavar="MODEL", help=f"learned models to run, from: {', '.join(CLI_NAMES)} (default: all).")
+    tracking.add_options(p)
     s = utils.parse_settings(p, argv)
     s.models = [m for m in LEARNED if s.models is None or m in {CLI_NAMES[c] for c in s.models}]
     return s
@@ -218,6 +220,8 @@ def main(argv=None):
     settings = parse_settings(argv)
     print (f'{settings=}')
     regions = utils.find_regions(settings.regions)
+    tracker = tracking.Tracker(settings, OUT_DIR, regions,
+                               params=dict(xgb=XGB_PARAMS, lgb=LGB_PARAMS, max_trees=MAX_TREES, patience=PATIENCE))
     plots.setup()
     if settings.save_forecasts:
         (OUT_DIR / "forecasts").mkdir(parents=True, exist_ok=True)
@@ -242,11 +246,13 @@ def main(argv=None):
             utils.forecast_table(starts, actual, forecasts, saved_quantiles).to_csv(OUT_DIR / "forecasts" / f"{region}_forecasts.csv", index=False, float_format="%.3f")
         print(f"{region}: test {test_start:%Y-%m-%d} to {test_end - pd.Timedelta(days=1):%Y-%m-%d}, {len(starts)} forecasts, "
               + (f"trees {', '.join(trees)}, " if trees else "") + f"{time.time() - t0:.0f}s")
+        tracker.region(region, cfe, len(starts), trees=", ".join(trees), seconds=round(time.time() - t0))
         if region == SPECIAL_REGION:
             plots.save_figure(plots.plot_example(region, starts, history, actual, forecasts, band=quantiles), OUT_DIR / f"{region}_example_forecast.png")
             plots.save_figure(plots.plot_error_by_hour(region, actual, forecasts, starts), OUT_DIR / f"{region}_error_by_hour.png")
 
     report(scores, q_scores, mean_cfe, settings.models)
+    tracker.finish()
 
 if __name__ == "__main__":
     main()
