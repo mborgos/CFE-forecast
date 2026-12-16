@@ -4,7 +4,11 @@
     python src/main.py tft --no-weather      both from the history of %CFE only
 
 They are the same network trained with the pinball loss: TFT on the median alone, TFT quantile on all QUANTILES at once.
-The hyperparameters are in configs/tft.json.
+The hyperparameters are in configs/tft.json. Its relative_inputs chooses how the network sees the history:
+    false   %CFE itself and the day of year
+    true    %CFE minus the mean of the 7 days of history, without the day of year. The network then cannot learn the usual
+            level of a season, which misleads it when a region's %CFE moves to a new level (CISO in 2026).
+Either way it predicts the difference to the 7-day mean.
 """
 from typing import cast
 import numpy as np
@@ -18,6 +22,8 @@ from utils import (HISTORY_HOURS, HORIZON_HOURS, QUANTILES, TFT, TFT_Q, TFT_Q_WX
 
 CONFIG = load_config("tft")
 MODEL_QUANTILES = {TFT: [0.5], TFT_WX: [0.5], TFT_Q: QUANTILES, TFT_Q_WX: QUANTILES}
+RELATIVE_INPUTS: bool = CONFIG["relative_inputs"]
+LEVEL_SCALE = 20                    # %CFE differences to the mean of the history are divided by this
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
@@ -120,8 +126,15 @@ def fill_missing(values: np.ndarray) -> np.ndarray:
 
 def make_inputs(starts: pd.DatetimeIndex, history: np.ndarray, weather: Weather | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """weather: from scale_weather, or None for the models without it."""
-    past = [history[..., None] / 100, calendar(starts, np.arange(-HISTORY_HOURS, 0))]
-    future = [mean_7d(history)[..., None] / 100, calendar(starts, np.arange(HORIZON_HOURS))]
+    past_cfe, future_cfe = history / 100, mean_7d(history) / 100
+    past_calendar, future_calendar = calendar(starts, np.arange(-HISTORY_HOURS, 0)), calendar(starts, np.arange(HORIZON_HOURS))
+    if RELATIVE_INPUTS:
+        level = history.mean(axis=1, keepdims=True)
+        past_cfe, future_cfe = (history - level) / LEVEL_SCALE, (mean_7d(history) - level) / LEVEL_SCALE
+        without_day_of_year = [0, 1, 3, 4]                  # sin and cos of the hour of day and day of week
+        past_calendar, future_calendar = past_calendar[..., without_day_of_year], future_calendar[..., without_day_of_year]
+    past = [past_cfe[..., None], past_calendar]
+    future = [future_cfe[..., None], future_calendar]
     if weather is not None:
         past.append(fill_missing(utils.past_weather(weather, starts, HISTORY_HOURS)))
         future.append(fill_missing(utils.forecast_weather(weather, starts)))
@@ -211,4 +224,5 @@ def predict(inputs: RegionInputs, models: list[str]) -> Prediction:
         if len(levels) > 1:
             quantiles[name] = q
         epochs.append(f"{name} epochs {n_epochs}")
-    return Prediction(forecasts, quantiles, note=", ".join(epochs))
+    inputs_note = "relative inputs" if RELATIVE_INPUTS else "absolute inputs"
+    return Prediction(forecasts, quantiles, note=f"{', '.join(epochs)} ({inputs_note})")
