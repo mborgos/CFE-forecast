@@ -1,0 +1,11 @@
+{
+  "kernel": "rbf",
+  "n_components": 300,
+  "gamma": 0.01,
+  "relative_inputs": true,
+  "window_step_hours": 1,
+  "max_train_rows": 200000,
+  "c_grid": [0.01, 0.1, 1],
+  "epsilon": 0.5,
+  "max_iter": 2000
+}
