@@ -70,6 +70,7 @@ python src/main.py <group> [options]
 | `lightgbm` | LightGBM + weather and LightGBM quantile + weather | LightGBM and LightGBM quantile |
 | `chronos` | Chronos-2 + weather | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
 | `tft` | TFT + weather and TFT quantile + weather | TFT and TFT quantile |
+| `svm` | SVR + weather | SVR |
 
 The models of the group are scored against the two naive baselines, last day and 7-day mean.
 
@@ -105,9 +106,9 @@ The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7d
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json`, `tft.json` and `svm.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
-To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `FIGURES` in `plots.py`. The benchmark runs every group in `MODEL_GROUPS`; the models its figures show are in `BENCHMARK` and `BENCHMARK_WX` in `plots.py`.
+To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `FIGURES` in `plots.py` for its run with and without weather. The benchmark runs every group in `MODEL_GROUPS`; the models its figures show are in `BENCHMARK` and `BENCHMARK_WX` in `plots.py`.
 
 The last 6 months of the data are the test period and the 6 months before are for validation, so each region needs well over a year of data.
 
@@ -183,6 +184,16 @@ The model weights are downloaded from Hugging Face on the first run. The models 
 With the weather, the network is also given the five GFS variables for the history (each day's own run at leads 0-23) and for the hours ahead (the 00 UTC run of the start day), and whether they are missing.
 
 It runs on the GPU when there is one, and is slow without. In `configs/tft.json`, a larger `window_step_hours` (hours between the starts of training windows) or a smaller `hidden_size` makes it faster.
+
+## Support vector regression (`svm`)
+
+`src/models/svm_model.py` fits a support vector regression (SVR), which predicts the difference to the 7-day mean. Its loss ignores errors smaller than `epsilon` (in pp) and counts larger ones by their absolute size. It is a point forecast, without quantiles.
+
+An SVR with a kernel needs memory and time that grow with the square of the number of training rows, far too much for the roughly millions of rows here. So with `"kernel": "rbf"` the RBF kernel is approximated with the Nystroem method: each row is mapped to `n_components` features whose dot products approximate the kernel, and a linear SVR is fitted on those. `"kernel": "linear"` fits the linear SVR on the features themselves.
+
+- **Features**: the 46 features of XGBoost and LightGBM (and their 11 weather features with the weather), with hour of day, day of week and the forecast day one-hot encoded, every column standardised on the training rows. With `"relative_inputs": true`, the features that are levels of %CFE are taken relative to the mean of the window's history and the day of year is left out, as in TFT.
+- **Training**: on forecasts starting every `window_step_hours` hours, at most `max_train_rows` rows drawn at random. Each `C` in `c_grid` is fitted on the training windows and the one with the lowest validation MAE is refitted on everything before the test period. A larger `C` fits the training data more closely.
+- **`gamma`** sets the width of the RBF kernel: larger values make the model more local. With about 100 standardised features, 0.01 is about 1 / (number of features).
 
 ## Output
 

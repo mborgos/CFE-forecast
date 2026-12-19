@@ -15,7 +15,7 @@ import reports
 import tracking
 import utils
 from models import naive
-from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, TFT,
+from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, SVM, SVM_WX, TFT,
                    TFT_Q, TFT_Q_WX, TFT_WX, XGB, XGB_WX, Prediction, RegionInputs, Run, results_dir)
 
 
@@ -38,6 +38,8 @@ MODEL_GROUPS = {
                           weather_models=[CHRONOS_WX]),
     "tft": ModelGroup("Temporal Fusion Transformer, point and quantile forecasts", "tft_model", [TFT, TFT_Q],
                       weather_models=[TFT_WX, TFT_Q_WX]),
+    "svm": ModelGroup("Support vector regression, RBF kernel approximated with Nystroem", "svm_model", [SVM],
+                      weather_models=[SVM_WX]),
 }
 
 def models_of(group: str, weather: bool) -> list[str]:
