@@ -1,4 +1,4 @@
-"""The tables printed in the terminal and the CSV files."""
+"""The tables printed in the terminal and the CSV files: those of every run, and the rankings of benchmark.py."""
 from dataclasses import dataclass
 from pathlib import Path
 import pandas as pd
@@ -8,15 +8,13 @@ from utils import INTERVAL, NAIVE, SPECIAL_REGION, WEATHER, percent_change, save
 @dataclass
 class Results:
     """Everything the tables are made from."""
-    new_models: list[str]                   # the models that were run now
-    saved_models: list[str]                 # the models they are compared with, from the saved forecasts of other groups
+    learned: list[str]                      # the models that were run: every model but the naive ones
     scores: pd.DataFrame                    # point scores by (region, model, metric)
     quantile_scores: pd.DataFrame | None    # the same for the quantile forecasts
     mean_cfe: dict[str, float]              # mean actual %CFE of each region
     details: pd.DataFrame | None            # Prediction.details of SPECIAL_REGION
 
     def __post_init__(self):
-        self.learned = self.saved_models + self.new_models          # every model but the naive ones
         self.models = NAIVE + self.learned
         self.regions = list(self.mean_cfe)
         self.mae = self.scores.xs("MAE", level="metric")            # (region, model) x forecast day
@@ -88,6 +86,36 @@ def report(r: Results):
              with_mean_and_median(window), decimals=1)
         print("The weather helps in: " + ", ".join(f"{name}: {n}/{len(r.regions)} regions" for name, n in (window < 0).sum().items()))
     show_quantile_summary(r)
+
+
+# --- The rankings of the benchmark --------------------------------------------------------------
+def ranking(r: Results) -> pd.DataFrame:
+    """One row per model, the lowest error first. Over the 7-day window: its MAE and its MAE against the best naive
+    model, both as the mean over regions, and the number of regions where it beats the best naive model and where it is
+    the best model of all."""
+    mae = r.mae["all"].unstack("model")[r.models]                                           # region x model
+    against_naive = pd.DataFrame({m: r.change(m, "best naive")["all"] for m in r.models})   # the same, in %
+    table = pd.DataFrame({"MAE, mean over regions (pp)": mae.mean(),
+                          "against best naive, mean over regions (%)": against_naive.mean(),
+                          "regions where it beats best naive": (against_naive < 0).sum(),
+                          "regions where it is the best model": mae.idxmin(axis=1).value_counts().reindex(r.models, fill_value=0)})
+    return table.sort_values(table.columns[0]).rename_axis(index="model")
+
+def quantile_ranking(quantile_scores: pd.DataFrame) -> pd.DataFrame:
+    """One row per model with quantiles, the lowest pinball loss first: the mean over regions of utils.quantile_summary."""
+    mean = utils.quantile_summary(quantile_scores).loc["mean over regions"]                 # by (measure, model)
+    table = mean.unstack(0)[list(mean.index.get_level_values(0).unique())]                  # the measures in their order
+    return table.sort_values(table.columns[0]).rename_axis(index="model", columns=None)
+
+def report_rankings(r: Results, out_dir: Path):
+    """Print and save the rankings: every model against every other, over all the regions."""
+    table, regions = ranking(r), f"{len(r.regions)} region{'s' if len(r.regions) > 1 else ''}"
+    show(f"All models: ranked by MAE over the 7-day window, {regions}", table)
+    save_table(table.round(4), out_dir / "model_ranking.csv")
+    if r.quantile_scores is not None:
+        table = quantile_ranking(r.quantile_scores)
+        show(f"All models with quantiles: ranked by pinball loss over the 7-day window, {regions} (target coverage {INTERVAL}%)", table)
+        save_table(table.round(4), out_dir / "quantile_ranking.csv")
 
 
 # --- CSV files ----------------------------------------------------------------------------------

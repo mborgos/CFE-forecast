@@ -48,8 +48,8 @@ def load_config(name: str) -> dict[str, Any]:
     return json.loads((CONFIG_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
 def results_dir(run_name: str) -> Path:
-    """Where main.py writes the results of a run. run_name: the model group, with _weather unless it is run with
-    --no-weather, e.g. results/cfe_7day_xgboost_weather and results/cfe_7day_xgboost."""
+    """Where a run writes its results. run_name: the model group of main.py, or benchmark for benchmark.py, with _weather
+    unless it is run with --no-weather, e.g. results/cfe_7day_xgboost_weather and results/cfe_7day_xgboost."""
     return RESULTS_DIR / f"cfe_7day_{run_name}"
 
 

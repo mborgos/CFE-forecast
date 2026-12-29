@@ -53,68 +53,78 @@ Failed requests are retried, and finished days are cached, so after an interrupt
 
 ## Forecasting code
 
-The models are run using `src/main.py`. Each group is a set of models that are run and scored together:
+Two scripts run the models. Every forecast they score is made in that run: neither reads the results of an earlier one.
+
+- `src/main.py <group>` trains and scores **one group** of models;
+- `src/benchmark.py` trains **every group** and compares all the models with each other.
+
+### One group: `main.py`
 
 ```bash
 python src/main.py <group> [options]
 ```
 
-| `<group>` | models with weather data | models with `--no-weather` option | compared with the saved forecasts of |
-|---|---|---|---|
-| `xgboost` | XGBoost | XGBoost | |
-| `lightgbm` | LightGBM and LightGBM quantile | LightGBM and LightGBM quantile | `xgboost` |
-| `chronos` | Chronos-2 | Chronos-2, Chronos-2 small, Chronos-2 (7 days) | `xgboost`, `lightgbm` |
-| `tft` | TFT and TFT quantile | TFT and TFT quantile | `xgboost`, `lightgbm` |
+| `<group>` | models with weather data | models with `--no-weather` option |
+|---|---|---|
+| `xgboost` | XGBoost | XGBoost |
+| `lightgbm` | LightGBM and LightGBM quantile | LightGBM and LightGBM quantile |
+| `chronos` | Chronos-2 | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
+| `tft` | TFT and TFT quantile | TFT and TFT quantile |
 
-Every group is also scored against the two naive baselines, last day and 7-day mean.
-
-`lightgbm`, `chronos` and `tft` are compared with the forecasts that other groups saved. To get the comparison, first run those groups with `--save-forecasts` and the same `--regions`, `--start`, `--end` and `--no-weather`. A group that a region has no saved forecasts of is left out of the comparison.
+The models of the group are scored against the two naive baselines, last day and 7-day mean, and with the weather against the same model without it.
 
 ```bash
-# without and with weather
-python src/main.py xgboost --save-forecasts
-python src/main.py lightgbm --save-forecasts
-python src/main.py chronos
-python src/main.py tft
-
-python src/main.py xgboost --no-weather --save-forecasts
-python src/main.py lightgbm --no-weather --save-forecasts
-python src/main.py chronos --no-weather
-python src/main.py tft --no-weather
+python src/main.py xgboost                  # without and with weather
+python src/main.py xgboost --no-weather     # on electricity data alone
 ```
 
-Options:
+### All models: `benchmark.py`
+
+```bash
+python src/benchmark.py                               # every model, without and with weather
+python src/benchmark.py --no-weather                  # every model, on electricity data alone
+python src/benchmark.py --groups xgboost lightgbm     # the models of these groups only
+```
+
+It trains the groups one after another on the same regions and test windows, keeps their forecasts in memory, and then scores all the models together. It prints the tables of a group run for all of them, then two rankings: every model by its MAE (mean over regions, against the best naive baseline, and the number of regions where it beats that baseline and where it is the best model), and the models with quantiles by their pinball loss.
+
+It takes as long as the group runs together: `--groups` and `--regions` make it shorter. Each group runs in a process of its own, because on macOS XGBoost and LightGBM crash when loaded together with the torch that Chronos-2 and TFT use.
+
+### Options
+
+Both scripts take:
 - `--no-weather`: run only the models without weather, which need only electricity data. By default, the models are run without and with the GFS weather forecasts.
 - `--regions CISO DE ...`: regions to score (default: every region with electricity and weather data, or with `--no-weather` every region with electricity data).
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
 - `--data auto|local|hf`: where the data comes from, see below (default: `auto`).
-- `--wandb`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)), with `--wandb-name "..."` to name it (default: the group, regions, period and models, e.g. `xgboost_weather · CISO, DE · XGBoost + XGBoost + weather`) and `--wandb-notes "what this run tries"`.
+- `--wandb`: log the run to Weights & Biases (see [Experiment tracking](#experiment-tracking-weights--biases)), with `--wandb-name "..."` to name it (default: the group, regions, period and models, e.g. `xgboost_weather · CISO, DE · XGBoost + XGBoost + weather`; for the benchmark, its groups in place of the models) and `--wandb-notes "what this run tries"`.
 
-The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7day_<group>/` with `--no-weather`.
+The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7day_<group>/` with `--no-weather`; those of the benchmark in `results/cfe_7day_benchmark_weather/` and `results/cfe_7day_benchmark/`. They are an output only: no script reads them, and `results/` is not in git (it is in `.gitignore`). With `--wandb`, a run's tables and main figures are also kept on W&B.
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
 **Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
-To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `REPORTS` in `reports.py` and `FIGURES` in `plots.py`.
+To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `FIGURES` in `plots.py`. The benchmark runs every group in `MODEL_GROUPS`; the models its figures show are in `BENCHMARK` and `BENCHMARK_WX` in `plots.py`.
 
 The last 6 months of the data are the test period and the 6 months before are for validation, so each region needs well over a year of data.
 
 ### Experiment tracking (Weights & Biases)
 
-Every group takes `--wandb`, which logs the run to the team project [`MIMUW_TEAMPROJECT/cfe-forecast`](https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast). Once per machine, after `pip install -r requirements.txt`, run `wandb login` and paste the API key it asks for. Then, for example:
+Both scripts take `--wandb`, which logs the run to the team project [`MIMUW_TEAMPROJECT/cfe-forecast`](https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast). Once per machine, after `pip install -r requirements.txt`, run `wandb login` and paste the API key it asks for. Then, for example:
 
 ```bash
 python src/main.py lightgbm --regions CISO DE --wandb --wandb-name "LightGBM num_leaves 31" --wandb-notes "fewer leaves against overfitting"
 ```
 
 A run holds:
-- **setup** (Overview tab, config): the command-line settings, the shared constants of `src/utils/settings.py`, the group's hyperparameters from `configs/`, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
+- **setup** (Overview tab, config): the command-line settings (`--data` as `data_source`), the shared constants of `src/utils/settings.py`, the hyperparameters of the group, or of every group of the benchmark, from `configs/`, the Hugging Face dataset revision and the git commit (commit before a run you want to keep, so the commit says what code produced it);
 - **data size:** the `data/regions` table, with for each region the hours in the training, validation and test periods, the number of test forecasts and the model's note from the progress line (e.g. the trees early stopping chose), plus the missing GFS runs and the % of test hours without weather when the weather is used; and its totals in the config (`data.train_hours` etc., also columns of the project's runs table);
-- **figures:** the PNGs at the top of the run's results folder, under `figures/` in the run's Charts tab (not the per-region charts in `by_region/`).
+- **figures:** the PNGs at the top of the run's results folder, under `figures/` in the run's Charts tab;
+- **scores:** the CSV tables at the top of the run's results folder (`scores_by_day.csv` and the others in [Output](#output)), as files in `results/` in the run's Files tab. They get no charts.
 
-The scores themselves stay in the terminal and `results/`.
+The per-region charts in `by_region/` and the forecasts of `--save-forecasts` are not uploaded: they are only in the results folder.
 
 To try things without filling the team project, set `WANDB_PROJECT=<your-own-project>`. Details are in `src/tracking.py`.
 
@@ -177,9 +187,10 @@ Every run prints its tables in the terminal and saves in its results folder:
 - `quantile_scores_by_day.csv`, if a model has quantiles: the pinball loss of each quantile and the coverage and width of the 80% interval;
 - `all_regions_mae.png`: the error of every region;
 - for one region (`SPECIAL_REGION` in `src/utils/settings.py`, if it is among those scored): `<REGION>_example_forecast.png`, an example forecast on the region's local time, and `<REGION>_error_by_hour.png`, the error by hour ahead;
-- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model, plus the 10th and 90th percentiles of the models with quantiles.
+- `forecasts/<REGION>_forecasts.csv`, only with `--save-forecasts`: every test forecast, one row per forecast start and hour ahead, with the actual %CFE and one column per model, plus the 10th and 90th percentiles of the models with quantiles;
+- for the benchmark, `model_ranking.csv` and, if a model has quantiles, `quantile_ranking.csv`: the two rankings. Its figures show one model of each group, the one with the weather unless you use `--no-weather`; its tables hold every model.
 
 Unless you use `--no-weather`, also:
 - `mae_by_hour_of_day.csv` and `all_regions_error_by_hour_of_day.png`: the error by the local hour of day of the target, all 7 forecast days together. Time zones are those in `data_collection`, except MISO, which is shown in Central time;
-- for `xgboost` and `lightgbm`, `<REGION>_weather_importance.csv` for `SPECIAL_REGION`: each weather feature's share of the total gain;
-- for `xgboost` and `lightgbm`, in `by_region/`: `<REGION>_error_by_hour.png` and `<REGION>_error_by_hour_of_day.png` for every region, instead of the one `<REGION>_error_by_hour.png` above.
+- for the groups `xgboost` and `lightgbm`, `<REGION>_weather_importance.csv` for `SPECIAL_REGION`: each weather feature's share of the total gain;
+- for the groups `xgboost` and `lightgbm`, in `by_region/`: `<REGION>_error_by_hour.png` and `<REGION>_error_by_hour_of_day.png` for every region, instead of the one `<REGION>_error_by_hour.png` above.
