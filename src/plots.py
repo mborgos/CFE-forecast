@@ -17,7 +17,7 @@ COLORS = {LAST_DAY: "#2a78d6", MEAN_7D: "#eb6834",
           XGB: "#1baf7a", XGB_WX: "#6a4ce2",
           LGB: "#8a4fd0", LGB_Q: "#d4417a", LGB_WX: "#8f2424", LGB_Q_WX: "#8f2424",
           CHRONOS: "#7a6000", CHRONOS_7D: "#7a6000", CHRONOS_SMALL: "#881177", CHRONOS_WX: "#005588",
-          TFT: "#0f9bb5", TFT_Q: "#b8860b", TFT_WX: "#244f8f", TFT_Q_WX: "#244f8f"}
+          TFT: "#0f9bb5", TFT_Q: "#b8860b", TFT_WX: "#fc3096", TFT_Q_WX: "#fc3096"}
 COLORS |= {m + CALIBRATED: COLORS[m] for m in (CHRONOS, CHRONOS_WX)}
 LINESTYLES = {CHRONOS_7D: "--"}       # models drawn with a non-solid line: here the same model as Chronos-2, given less history
 INK, MUTED, AXIS, GRID, SURFACE = "#52514e", "#898781", "#c3c2b7", "#e1e0d9", "#fcfcfb"
@@ -191,7 +191,7 @@ def plot_regions_by_hour_of_day(by_hour: dict[str, pd.DataFrame], models: list[s
 
 # --- The figures of each run ------------------------------------------------------------------
 class Figures(NamedTuple):
-    """The models that each figure of a run shows, to keep it readable; None: all. Models without forecasts are left out."""
+    """The models that each figure of a run shows, to keep it readable; None: all. Models that were not run are left out."""
     example: tuple[str, ...] | None = None          # the example forecast of SPECIAL_REGION
     band: str | None = None                         # the model whose interval the example forecast shows
     regions: tuple[str, ...] | None = None          # the error of every region
@@ -199,22 +199,25 @@ class Figures(NamedTuple):
     hour_of_day: tuple[str, ...] | None = None      # the error by hour of day, not with --no-weather
     every_region: bool = False                      # error charts of every region in by_region/, not only of SPECIAL_REGION
 
-# By run: the model group, with _weather unless it is run with --no-weather. XGB_WX and LGB have similar colours: keep them apart.
+# By run: the model group, or benchmark, with _weather unless it is run with --no-weather. The benchmark shows one model of
+# each group, so that their lines can be told apart: every model is in its tables.
+BENCHMARK = (MEAN_7D, XGB, LGB, CHRONOS, TFT)
+BENCHMARK_WX = (MEAN_7D, XGB_WX, LGB_WX, CHRONOS_WX, TFT_WX)
 FIGURES = {
     "xgboost": Figures(),
     "lightgbm": Figures(band=LGB_Q),
-    "chronos": Figures(example=(MEAN_7D, XGB, LGB, LGB_Q, CHRONOS, CHRONOS_SMALL), band=CHRONOS,
-                       regions=(MEAN_7D, XGB, LGB, LGB_Q, CHRONOS, CHRONOS_SMALL)),
+    "chronos": Figures(example=(MEAN_7D, CHRONOS, CHRONOS_SMALL), band=CHRONOS, regions=(MEAN_7D, CHRONOS, CHRONOS_SMALL)),
+    "tft": Figures(example=(MEAN_7D, TFT, TFT_Q), band=TFT_Q, regions=(MEAN_7D, TFT, TFT_Q)),
+    "benchmark": Figures(example=BENCHMARK, regions=BENCHMARK, hour_ahead=BENCHMARK),
     "xgboost_weather": Figures(regions=(MEAN_7D, XGB, XGB_WX), hour_of_day=(MEAN_7D, XGB, XGB_WX), every_region=True),
     "lightgbm_weather": Figures(example=(MEAN_7D, LGB, LGB_WX), band=LGB_Q_WX, regions=(MEAN_7D, LGB, LGB_WX),
                                 hour_ahead=(LAST_DAY, MEAN_7D, LGB, LGB_WX), hour_of_day=(MEAN_7D, LGB, LGB_WX), every_region=True),
-    "chronos_weather": Figures(example=(XGB_WX, LGB_WX, CHRONOS_WX), band=CHRONOS_WX + CALIBRATED,
-                               regions=(MEAN_7D, XGB_WX, LGB_WX, CHRONOS, CHRONOS_WX),
-                               hour_ahead=(MEAN_7D, XGB_WX, LGB_WX, CHRONOS, CHRONOS_WX),
-                               hour_of_day=(XGB_WX, LGB_WX, CHRONOS_WX)),
-    "tft": Figures(example=(MEAN_7D, XGB, LGB_Q, TFT, TFT_Q), band=TFT_Q, regions=(MEAN_7D, XGB, LGB, LGB_Q, TFT, TFT_Q)),
-    "tft_weather": Figures(example=(XGB_WX, LGB_WX, TFT_WX), band=TFT_Q_WX, regions=(MEAN_7D, XGB_WX, LGB_WX, TFT, TFT_WX),
-                           hour_ahead=(MEAN_7D, XGB_WX, LGB_WX, TFT, TFT_WX), hour_of_day=(XGB_WX, LGB_WX, TFT, TFT_WX)),
+    "chronos_weather": Figures(example=(MEAN_7D, CHRONOS, CHRONOS_WX), band=CHRONOS_WX + CALIBRATED,
+                               regions=(MEAN_7D, CHRONOS, CHRONOS_WX), hour_ahead=(MEAN_7D, CHRONOS, CHRONOS_WX),
+                               hour_of_day=(MEAN_7D, CHRONOS, CHRONOS_WX)),
+    "tft_weather": Figures(example=(MEAN_7D, TFT, TFT_WX), band=TFT_Q_WX, regions=(MEAN_7D, TFT, TFT_WX),
+                           hour_ahead=(MEAN_7D, TFT, TFT_WX), hour_of_day=(MEAN_7D, TFT, TFT_WX)),
+    "benchmark_weather": Figures(example=BENCHMARK_WX, regions=BENCHMARK_WX, hour_ahead=BENCHMARK_WX, hour_of_day=BENCHMARK_WX),
 }
 
 def save_figures(run_name: str, runs: dict[str, Run], models: list[str], summary: pd.DataFrame,
