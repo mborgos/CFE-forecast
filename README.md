@@ -70,6 +70,7 @@ python src/main.py <group> [options]
 | `lightgbm` | LightGBM + weather and LightGBM quantile + weather | LightGBM and LightGBM quantile |
 | `chronos` | Chronos-2 + weather | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
 | `tft` | TFT + weather and TFT quantile + weather | TFT and TFT quantile |
+| `ridge` | Ridge + weather | Ridge |
 
 The models of the group are scored against the two naive baselines, last day and 7-day mean.
 
@@ -105,7 +106,7 @@ The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7d
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json`, `tft.json` and `ridge.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
 To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `FIGURES` in `plots.py`. The benchmark runs every group in `MODEL_GROUPS`; the models its figures show are in `BENCHMARK` and `BENCHMARK_WX` in `plots.py`.
 
@@ -183,6 +184,13 @@ The model weights are downloaded from Hugging Face on the first run. The models 
 With the weather, the network is also given the five GFS variables for the history (each day's own run at leads 0-23) and for the hours ahead (the 00 UTC run of the start day), and whether they are missing.
 
 It runs on the GPU when there is one, and is slow without. In `configs/tft.json`, a larger `window_step_hours` (hours between the starts of training windows) or a smaller `hidden_size` makes it faster.
+
+## Ridge regression (`ridge`)
+
+`src/models/ridge_model.py` fits a ridge regression: linear least squares with an L2 penalty on the weights. It predicts the difference to the 7-day mean, like XGBoost, and is a point forecast, without quantiles. It is fitted from the Gram matrix of the features, built in batches, so trying every penalty in `alpha_grid` costs one small linear solve each and memory stays low; a region takes 10-15 seconds.
+
+- **Features**: the 46 features of XGBoost and LightGBM (and their 11 weather features with the weather), with hour of day, day of week and the forecast day one-hot encoded, every column standardised. With `"relative_inputs": true`, the features that are levels of %CFE are taken relative to the mean of the window's history and the day of year is left out, as in TFT.
+- **Training**: on forecasts starting every `window_step_hours` hours. Each `alpha` in `alpha_grid` (larger: smaller weights, closer to the 7-day mean) is fitted on the training windows, and the one with the lowest validation MAE is refitted on everything before the test period.
 
 ## Output
 
