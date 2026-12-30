@@ -12,7 +12,7 @@ xgboost==3.2.0
 lightgbm==4.7.0
 scikit-learn==1.9.1
 matplotlib==3.11.2
-chronos-forecasting==2.3.2
+chronos-forecasting==3.0.0
 torch==2.15.0
 plotly==7.2.0
 nbformat==5.11.1

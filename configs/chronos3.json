@@ -1,0 +1,6 @@
+{
+  "model": "amazon/chronos-3-base",
+  "context_hours": 8192,
+  "batch_size": 32,
+  "training_cutoff": "2025-01-15"
+}

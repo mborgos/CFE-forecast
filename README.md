@@ -70,6 +70,7 @@ python src/main.py <group> [options]
 | `lightgbm` | LightGBM + weather and LightGBM quantile + weather | LightGBM and LightGBM quantile |
 | `chronos` | Chronos-2 + weather | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
 | `tft` | TFT + weather and TFT quantile + weather | TFT and TFT quantile |
+| `chronos3` | Chronos-3 + weather | Chronos-3 |
 
 The models of the group are scored against the two naive baselines, last day and 7-day mean.
 
@@ -105,7 +106,7 @@ The results are saved in `results/cfe_7day_<group>_weather/`, or `results/cfe_7d
 
 **Data.** With `--data auto`, a run reads `data/` if it holds what the run needs: electricity data, and weather unless you use `--no-weather`, for every region in `--regions`, or for at least one region without `--regions`. Otherwise it uses the Hugging Face dataset `borgos/cfe-forecast`, which is downloaded once and cached. The two are never mixed in one run, and the first lines of the output say which one is used. `--data local` and `--data hf` force one of them.
 
-**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
+**Hyperparameters** are in `configs/`, one file per model family: `xgboost.json`, `lightgbm.json`, `chronos.json`, `chronos3.json` and `tft.json`. The forecast horizon, the test and validation months, the quantiles and `SPECIAL_REGION` are shared by every model, at the top of `src/utils/settings.py`.
 
 To add a model, write a file for it in `models/` with a function `predict(inputs, models)`, which takes the data of one region and the names of the models to run, and returns a `Prediction` (see `utils/forecasting.py`). Put the model's name in `utils/settings.py` and its colour in `COLORS` in `plots.py`. Then add it to a group in `MODEL_GROUPS` in `main.py`, or make a new group there, which also needs an entry in `FIGURES` in `plots.py`. The benchmark runs every group in `MODEL_GROUPS`; the models its figures show are in `BENCHMARK` and `BENCHMARK_WX` in `plots.py`.
 
@@ -172,6 +173,18 @@ Chronos-2 was released on 20 Oct 2025, so a test period after that date cannot h
 **Calibrated intervals.** In the context Chronos-2 sees how %CFE follows near-observed weather, and it trusts the forecasts for days 5-7 as much, so with the weather its 80% interval gets too narrow as the lead grows. The run therefore also forecasts every day of the validation period and, separately for each forecast day, shifts the 10th and 90th percentiles so that 10% and 90% of the validation actuals fall below them (`calibrate_quantiles`). The median, and so the MAE, is unchanged. Both are scored: "Chronos-2 + weather" and "Chronos-2 + weather (calibrated)", and the same for Chronos-2 without weather.
 
 The model weights are downloaded from Hugging Face on the first run. The models run on the GPU when there is one (CUDA, or MPS on Apple silicon). The context length and batch size are in `configs/chronos.json`.
+
+## Chronos-3, zero-shot (`chronos3`)
+
+Chronos-3 (Dec 2026) is the successor of Chronos-2, in five sizes from 25M to 1.5B parameters, with up to 32,768 hours of context. It is used like Chronos-2, from the same `src/models/chronos_model.py`: zero-shot, given the last `context_hours` hours of %CFE (and, with the weather, the GFS variables as past and future covariates), with the intervals of Chronos-3 + weather also calibrated on the validation period. It is called through its DataFrame interface, `predict_df`. Its text steering (notes about future events, through an LLM on AWS Bedrock) is not used.
+
+`configs/chronos3.json`:
+- `model`: the Hugging Face model, `amazon/chronos-3-base` (473M). The others are `amazon/chronos-3-tiny`, `-mini`, `-small` and `-large`. Base needs a GPU to be reasonably fast; on a CPU, use tiny or small.
+- `context_hours`: 8192, as Chronos-2 sees, so that the two compare on the same history; up to 32768, or `null` for the model's maximum.
+- `batch_size`: series per call. Each forecast with the weather counts as 6 (%CFE and 5 variables). Lower it if the GPU runs out of memory.
+- `training_cutoff`: 2025-01-15, the end of Chronos-3's real training data according to its model card. A run whose validation or test forecasts start before it prints a warning, as Chronos-3 may have seen those hours; the default test period (from Dec 2025) is well after it.
+
+It needs `chronos-forecasting` 3.0 (`pip install -r requirements.txt`), which also runs Chronos-2.
 
 ## Temporal Fusion Transformer (`tft`)
 

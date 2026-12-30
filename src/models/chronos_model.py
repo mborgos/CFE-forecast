@@ -2,25 +2,28 @@
 
     python src/main.py chronos                   Chronos-2 without and with the weather as covariates
     python src/main.py chronos --no-weather      Chronos-2 and Chronos-2 small, from the %CFE series alone
+    python src/main.py chronos3                  Chronos-3, with the weather as covariates (--no-weather: without)
 
 Chronos-2 (https://github.com/amazon-science/chronos-forecasting), base (120M parameters) and small (28M),
 forecasts the same test windows as the other models, with no training on this data. With the weather, it is also
 given the five GFS variables that XGBoost + weather uses, over the context and for the 168 hours ahead, and the
-intervals are also returned calibrated on the validation period.
+intervals are also returned calibrated on the validation period. Chronos-3 (group chronos3, configs/chronos3.json), its
+successor, is used the same way, through its DataFrame interface (predict_df).
 """
 from functools import cache
 import time
-from typing import cast
+from typing import Any, cast
 import numpy as np
 import pandas as pd
 import torch
 from chronos import Chronos2Pipeline
 import utils
-from utils import (CALIBRATED, CHRONOS, CHRONOS_7D, CHRONOS_WX, HORIZON_DAYS, HORIZON_HOURS, MEDIAN, QUANTILES,
-                   WEATHER_COLUMNS, Prediction, RegionInputs, Weather, load_config)
+from utils import (CALIBRATED, CHRONOS, CHRONOS3, CHRONOS_7D, HORIZON_DAYS, HORIZON_HOURS, MEDIAN, QUANTILES,
+                   WEATHER, WEATHER_COLUMNS, Prediction, RegionInputs, Weather, load_config)
 
 CONFIG = load_config("chronos")
-SIZES: dict[str, str] = CONFIG["models"]
+CONFIG3 = load_config("chronos3")
+SIZES: dict[str, str] = CONFIG["models"] | {CHRONOS3: CONFIG3["model"]}
 CONTEXT_HOURS: int | None = CONFIG["context_hours"]
 BATCH_SIZE: int = CONFIG["batch_size"]
 VARIABLES = list(WEATHER_COLUMNS)       # wind speed, temperature, dew point, solar radiation, precipitation
@@ -34,12 +37,23 @@ VARIABLES = list(WEATHER_COLUMNS)       # wind speed, temperature, dew point, so
 #   how much of its score comes from the longer history.
 # - Outputs: the QUANTILES, clipped to 0-100. The median is the point forecast, 0.1-0.9 the 80% interval.
 # - Leakage: Chronos-2 was released on 20 Oct 2025, so a test period after that date was not in its training data.
+#   Chronos-3's model card gives 15 Jan 2025 as the end of its real training data (CONFIG3["training_cutoff"]); a run
+#   whose validation or test forecasts start before it gets a warning.
 
 @cache
-def load_chronos(name: str) -> tuple[Chronos2Pipeline, int]:
+def load_chronos(name: str) -> tuple[Any, int]:
     """The pipeline of a model in SIZES, on CUDA, Apple's MPS or the CPU, whichever is available, and the hours of
     context to give it. Loaded once per run; the weights are downloaded once and cached."""
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    if name == CHRONOS3:
+        try:
+            from chronos import Chronos3Pipeline
+        except ImportError:
+            raise SystemExit("Chronos-3 needs chronos-forecasting 3.0 or newer: pip install -r requirements.txt") from None
+        pipeline = Chronos3Pipeline.from_pretrained(SIZES[name], device_map=device)
+        context_hours = CONFIG3["context_hours"] or getattr(pipeline, "model_context_length", 8192)
+        print(f"    loaded {name} ({SIZES[name]}) on {device}, context {context_hours} h", flush=True)
+        return pipeline, context_hours
     pipeline = Chronos2Pipeline.from_pretrained(SIZES[name], device_map=device)
     context_hours = CONTEXT_HOURS or pipeline.model_context_length
     print(f"    loaded {name} ({SIZES[name]}) on {pipeline.model.device}, context {context_hours} h", flush=True)
@@ -50,22 +64,50 @@ def contexts(cfe: pd.Series, starts: pd.DatetimeIndex, hours: int) -> list[np.nd
     y, rows = cfe.to_numpy(np.float32), cfe.index.get_indexer(starts)
     return [y[max(0, r - hours):r] for r in rows]
 
-def chronos_forecast(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict]) -> np.ndarray:
+def chronos_forecast(pipeline: Any, context: list[np.ndarray] | list[dict], starts: pd.DatetimeIndex) -> np.ndarray:
     """Quantile forecasts as (forecast, hour ahead, quantile). context: one %CFE array per forecast, or one dict
-    per forecast with covariates (see weather_inputs). Clipped to 0-100 and sorted so quantiles never cross."""
+    per forecast with covariates (see weather_inputs), ending the hour before each of starts. Clipped to 0-100 and
+    sorted so quantiles never cross."""
+    if not isinstance(pipeline, Chronos2Pipeline):
+        return chronos3_forecast(pipeline, context, starts)
     q, _ = pipeline.predict_quantiles(context, prediction_length=HORIZON_HOURS, quantile_levels=QUANTILES, batch_size=BATCH_SIZE)
     q = torch.stack(q)[:, 0].float().cpu().numpy()             # the single target variate: (forecast, hour ahead, quantile)
     return np.sort(np.clip(q, 0, 100), axis=-1)
 
-def chronos_forecast_progress(pipeline: Chronos2Pipeline, context: list[np.ndarray] | list[dict], label: str) -> np.ndarray:
+def chronos3_forecast(pipeline: Any, context: list[np.ndarray] | list[dict], starts: pd.DatetimeIndex) -> np.ndarray:
+    """chronos_forecast with Chronos-3, through predict_df: each forecast is one series (id) of the context, with the
+    past covariates as extra columns, and its future covariates are given in future_df."""
+    items = [item if isinstance(item, dict) else {"target": item} for item in context]
+    hour = pd.Timedelta(hours=1)
+    context_df = pd.concat([pd.DataFrame({"id": i, "timestamp": start - hour * np.arange(len(item["target"]), 0, -1),
+                                          "target": item["target"], **item.get("past_covariates", {})})
+                            for i, (item, start) in enumerate(zip(items, starts))], ignore_index=True)
+    future_df = None
+    if "future_covariates" in items[0]:
+        future_df = pd.concat([pd.DataFrame({"id": i, "timestamp": start + hour * np.arange(HORIZON_HOURS),
+                                             **item["future_covariates"]})
+                               for i, (item, start) in enumerate(zip(items, starts))], ignore_index=True)
+    pred = pipeline.predict_df(context_df, future_df=future_df, prediction_length=HORIZON_HOURS, quantile_levels=QUANTILES,
+                               id_column="id", timestamp_column="timestamp", target="target")
+    columns = {str(c): c for c in pred.columns}                 # one column per quantile level, named after it, e.g. "0.1"
+    if any(str(q) not in columns for q in QUANTILES) or len(pred) != len(items) * HORIZON_HOURS:
+        raise SystemExit(f"Chronos-3 returned an unexpected table: {len(pred)} rows, columns {list(columns)}; expected "
+                         f"{len(items) * HORIZON_HOURS} rows and a column for each quantile in {QUANTILES}")
+    pred = pred.sort_values(["id", "timestamp"])
+    q = pred[[columns[str(q)] for q in QUANTILES]].to_numpy(np.float32).reshape(len(items), HORIZON_HOURS, len(QUANTILES))
+    return np.sort(np.clip(q, 0, 100), axis=-1)
+
+def chronos_forecast_progress(pipeline: Any, context: list[np.ndarray] | list[dict], starts: pd.DatetimeIndex,
+                              label: str) -> np.ndarray:
     """chronos_forecast in chunks of one batch each, printing a progress line that updates after each chunk.
     A chunk is as many forecasts as fit in one batch (each covariate counts as a series), so it is no slower."""
     first = context[0]
     series = 1 + len(first.get("past_covariates", {})) if isinstance(first, dict) else 1
-    chunk = max(1, BATCH_SIZE // series)
+    batch = BATCH_SIZE if isinstance(pipeline, Chronos2Pipeline) else CONFIG3["batch_size"]
+    chunk = max(1, batch // series)
     out, t0 = [], time.time()
     for i in range(0, len(context), chunk):
-        out.append(chronos_forecast(pipeline, context[i:i + chunk]))
+        out.append(chronos_forecast(pipeline, context[i:i + chunk], starts[i:i + chunk]))
         print(f"\r    {label}: {min(i + chunk, len(context))}/{len(context)} forecasts, {time.time() - t0:.0f}s",
               end="", flush=True)
     return np.concatenate(out)
@@ -119,16 +161,23 @@ def predict(inputs: RegionInputs, models: list[str]) -> Prediction:
     def forecast(name: str, starts: pd.DatetimeIndex, history: np.ndarray, period: str) -> np.ndarray:
         label = f"{period:10} {name}"
         if name == CHRONOS_7D:
-            return chronos_forecast_progress(load_chronos(CHRONOS)[0], list(history.astype(np.float32)), label)
-        pipeline, context_hours = load_chronos(name if name in SIZES else CHRONOS)
+            return chronos_forecast_progress(load_chronos(CHRONOS)[0], list(history.astype(np.float32)), starts, label)
+        base = name.removesuffix(WEATHER)
+        pipeline, context_hours = load_chronos(base if base in SIZES else CHRONOS)
         context = contexts(cfe, starts, context_hours)
         if period == "test" and (shortest := min(len(c) for c in context)) < context_hours:
             notes.append(f"{name} context only {shortest} h for the first forecast")
-        if name == CHRONOS_WX:
+        if name.endswith(WEATHER):
             print(f"{label}: preparing weather covariates...", flush=True)
             context = weather_inputs(weather, starts, context)
-        return chronos_forecast_progress(pipeline, context, label)
+        return chronos_forecast_progress(pipeline, context, starts, label)
 
+    if any(m.startswith(CHRONOS3) for m in models):
+        first = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))[0] if weather is not None else inputs.starts[0]
+        if first < pd.Timestamp(CONFIG3["training_cutoff"], tz=first.tz):
+            print(f"WARNING: forecasts from {first:%Y-%m-%d}, before the end of Chronos-3's training data "
+                  f"({CONFIG3['training_cutoff']}): it may have seen them", flush=True)
+            notes.append("WARNING: Chronos-3 may have seen this period")
     quantiles = {name: forecast(name, inputs.starts, inputs.history, "test") for name in models}
     if weather is not None:
         val_start, test_start, _ = utils.split_dates(cast(pd.DatetimeIndex, cfe.index))

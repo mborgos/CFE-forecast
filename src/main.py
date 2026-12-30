@@ -15,8 +15,8 @@ import reports
 import tracking
 import utils
 from models import naive
-from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX, NAIVE, SPECIAL_REGION, TFT,
-                   TFT_Q, TFT_Q_WX, TFT_WX, XGB, XGB_WX, Prediction, RegionInputs, Run, results_dir)
+from utils import (CHRONOS, CHRONOS3, CHRONOS3_WX, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, LGB_Q_WX, LGB_WX,
+                   NAIVE, SPECIAL_REGION, TFT, TFT_Q, TFT_Q_WX, TFT_WX, XGB, XGB_WX, Prediction, RegionInputs, Run, results_dir)
 
 
 # --- The model groups ---------------------------------------------------------------------------
@@ -36,6 +36,7 @@ MODEL_GROUPS = {
                            weather_models=[LGB_WX, LGB_Q_WX]),
     "chronos": ModelGroup("Chronos-2, zero-shot", "chronos_model", [CHRONOS, CHRONOS_SMALL, CHRONOS_7D],
                           weather_models=[CHRONOS_WX]),
+    "chronos3": ModelGroup("Chronos-3, zero-shot", "chronos_model", [CHRONOS3], weather_models=[CHRONOS3_WX]),
     "tft": ModelGroup("Temporal Fusion Transformer, point and quantile forecasts", "tft_model", [TFT, TFT_Q],
                       weather_models=[TFT_WX, TFT_Q_WX]),
 }
