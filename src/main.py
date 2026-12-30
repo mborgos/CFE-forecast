@@ -20,24 +20,24 @@ from utils import (CHRONOS, CHRONOS_7D, CHRONOS_SMALL, CHRONOS_WX, LGB, LGB_Q, L
 
 
 # --- The model groups ---------------------------------------------------------------------------
-# Each group is a set of models that are run and scored together: `python src/main.py <group>`. The models are run without and
-# with the GFS weather forecasts, or with --no-weather only without them.
+# Each group is a set of models that are run and scored together: `python src/main.py <group>`. The models are run with the
+# GFS weather forecasts, or with --no-weather without them.
 
 @dataclass(frozen=True)
 class ModelGroup:
     description: str
     file: str                           # the file in models/ whose predict function forecasts a region
     models: list[str]                   # the models to run with --no-weather
-    weather_models: list[str]           # the models to run by default: without and with the weather
+    weather_models: list[str]           # the models to run by default: with the weather
 
 MODEL_GROUPS = {
-    "xgboost": ModelGroup("XGBoost", "xgboost_model", [XGB], weather_models=[XGB, XGB_WX]),
+    "xgboost": ModelGroup("XGBoost", "xgboost_model", [XGB], weather_models=[XGB_WX]),
     "lightgbm": ModelGroup("LightGBM, point and quantile forecasts", "lightgbm_model", [LGB, LGB_Q],
-                           weather_models=[LGB, LGB_Q, LGB_WX, LGB_Q_WX]),
+                           weather_models=[LGB_WX, LGB_Q_WX]),
     "chronos": ModelGroup("Chronos-2, zero-shot", "chronos_model", [CHRONOS, CHRONOS_SMALL, CHRONOS_7D],
-                          weather_models=[CHRONOS, CHRONOS_WX]),
+                          weather_models=[CHRONOS_WX]),
     "tft": ModelGroup("Temporal Fusion Transformer, point and quantile forecasts", "tft_model", [TFT, TFT_Q],
-                      weather_models=[TFT, TFT_Q, TFT_WX, TFT_Q_WX]),
+                      weather_models=[TFT_WX, TFT_Q_WX]),
 }
 
 def models_of(group: str, weather: bool) -> list[str]:
@@ -61,7 +61,7 @@ def add_options(parser: argparse.ArgumentParser):
     parser.add_argument("--regions", nargs="+", metavar="REGION",
                         help="regions to score (default: every region with the data the run needs)")
     parser.add_argument("--no-weather", dest="weather", action="store_false",
-                        help="run only models without weather, on electricity data alone (default: without and with the GFS weather)")
+                        help="run only models without weather, on electricity data alone (default: the models with the GFS weather)")
     parser.add_argument("--start", type=date, metavar="DATE",
                         help="first day of electricity data to use, e.g. 2023-01-01 (default: the first day available)")
     parser.add_argument("--end", type=date, metavar="DATE",

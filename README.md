@@ -64,24 +64,24 @@ Two scripts run the models. Every forecast they score is made in that run: neith
 python src/main.py <group> [options]
 ```
 
-| `<group>` | models with weather data | models with `--no-weather` option |
+| `<group>` | models by default, with weather data | models with `--no-weather` option |
 |---|---|---|
-| `xgboost` | XGBoost | XGBoost |
-| `lightgbm` | LightGBM and LightGBM quantile | LightGBM and LightGBM quantile |
-| `chronos` | Chronos-2 | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
-| `tft` | TFT and TFT quantile | TFT and TFT quantile |
+| `xgboost` | XGBoost + weather | XGBoost |
+| `lightgbm` | LightGBM + weather and LightGBM quantile + weather | LightGBM and LightGBM quantile |
+| `chronos` | Chronos-2 + weather | Chronos-2, Chronos-2 small, Chronos-2 (7 days) |
+| `tft` | TFT + weather and TFT quantile + weather | TFT and TFT quantile |
 
-The models of the group are scored against the two naive baselines, last day and 7-day mean, and with the weather against the same model without it.
+The models of the group are scored against the two naive baselines, last day and 7-day mean.
 
 ```bash
-python src/main.py xgboost                  # without and with weather
+python src/main.py xgboost                  # with weather
 python src/main.py xgboost --no-weather     # on electricity data alone
 ```
 
 ### All models: `benchmark.py`
 
 ```bash
-python src/benchmark.py                               # every model, without and with weather
+python src/benchmark.py                               # every model with weather
 python src/benchmark.py --no-weather                  # every model, on electricity data alone
 python src/benchmark.py --groups xgboost lightgbm     # the models of these groups only
 python src/benchmark.py --from-wandb xgboost tft:v3   # these groups' forecasts from W&B, the others trained
@@ -94,7 +94,7 @@ It takes as long as the group runs together: `--groups` and `--regions` make it 
 ### Options
 
 Both scripts take:
-- `--no-weather`: run only the models without weather, which need only electricity data. By default, the models are run without and with the GFS weather forecasts.
+- `--no-weather`: run only the models without weather, which need only electricity data. By default, the models with the GFS weather forecasts are run.
 - `--regions CISO DE ...`: regions to score (default: every region with electricity and weather data, or with `--no-weather` every region with electricity data).
 - `--start 2023-01-01`, `--end 2025-06-30`: the period of data to use (default: all available).
 - `--save-forecasts`: also save every forecast to `forecasts/<REGION>_forecasts.csv`.
@@ -126,7 +126,7 @@ A run holds:
 - **scores:** the CSV tables at the top of the run's results folder (`scores_by_day.csv` and the others in [Output](#output)), as files in `results/` in the run's Files tab. They get no charts.
 - **forecasts** (`main.py` only): the test forecasts of every region, as a new version of the artifact `forecasts-<group>_weather` (or `forecasts-<group>` with `--no-weather`), in the same tables as `--save-forecasts`.
 
-`benchmark.py --from-wandb GROUP[:VERSION]` takes a group's forecasts from that artifact instead of training it: the latest version, or `VERSION`, such as `v3` or an alias added on W&B. Given more than once, a group is compared with itself, e.g. `python src/benchmark.py --groups chronos --from-wandb chronos:v1 chronos:v2`: its models are named after the version (`v1: Chronos-2`, `v2: Chronos-2`) in the tables and shown in every figure, each in a colour of its own. It stops if they are for other test windows (other data, `--start` or `--end`) or lack a region. It needs `wandb login`, but not `--wandb`; with `--wandb`, the benchmark run records which versions it used.
+`benchmark.py --from-wandb GROUP[:VERSION]` takes a group's forecasts from that artifact instead of training it: the latest version, or `VERSION`, such as `v3` or an alias added on W&B. Given more than once, a group is compared with itself, e.g. `python src/benchmark.py --groups chronos --from-wandb chronos:v1 chronos:v2`: its models are named after the version (`v1: Chronos-2`, `v2: Chronos-2`) in the tables and shown in every figure, each in a colour of its own. `GROUP/no-weather` takes the models of the group's `--no-weather` run instead (`GROUP/weather` the models with weather, in a `--no-weather` benchmark), so that a group can be compared with and without weather, e.g. `python src/benchmark.py --groups xgboost --from-wandb xgboost xgboost/no-weather`; the table of each model with the weather against the same model without it comes back. The upload must cover every region of the benchmark: a weather upload has only the regions with weather data, so a `--no-weather` benchmark that loads one needs `--regions`. It stops if they are for other test windows (other data, `--start` or `--end`) or lack a region. It needs `wandb login`, but not `--wandb`; with `--wandb`, the benchmark run records which versions it used.
 
 The per-region charts in `by_region/` are not uploaded: they are only in the results folder.
 
