@@ -5,15 +5,19 @@ Train every group of models and compare all the models with each other.
     python src/benchmark.py --no-weather                  every model, on electricity data alone
     python src/benchmark.py --groups xgboost lightgbm     the models of these groups only
     python src/benchmark.py --from-wandb xgboost tft:v3   the forecasts of these groups from W&B, the others trained
+    python src/benchmark.py --groups chronos --from-wandb chronos:v1 chronos:v2     two versions of a group's forecasts
 
 Every forecast is made in this run and kept in memory until the models are scored together, except those of the groups
-of --from-wandb: the forecasts that `main.py <group> --wandb` uploaded, checked to be for the same test windows. Nothing
-is read from results/. The groups and the other options are those of main.py, which trains and scores one group.
+of --from-wandb: the forecasts that `main.py <group> --wandb` uploaded, checked to be for the same test windows. A group
+given more than once is compared with itself: its models are named after the version, e.g. "v1: Chronos-2", and shown in
+every figure. Nothing is read from results/. The groups and the other options are those of main.py, which trains and
+scores one group.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
 import time
+import plots
 import reports
 import tracking
 import utils
@@ -28,13 +32,22 @@ def parse_settings(argv=None) -> argparse.Namespace:
                         help=f"groups to train and compare: {', '.join(MODEL_GROUPS)} (default: all)")
     parser.add_argument("--from-wandb", nargs="+", default=[], metavar="GROUP[:VERSION]",
                         help="groups whose forecasts are taken from W&B instead of trained: the latest version uploaded by "
-                             "`main.py <group> --wandb`, or VERSION, e.g. tft:v3 or an alias given on W&B")
+                             "`main.py <group> --wandb`, or VERSION, e.g. tft:v3 or an alias given on W&B. A group given "
+                             "more than once, e.g. chronos:v1 chronos:v2, compares its versions")
     add_options(parser)
     settings = parse(parser, argv)
-    settings.from_wandb = dict((item.split(":", 1) + ["latest"])[:2] for item in settings.from_wandb)    # group -> version
-    if unknown := set(settings.from_wandb) - set(MODEL_GROUPS):
+    settings.from_wandb = [tuple((item.split(":", 1) + ["latest"])[:2]) for item in settings.from_wandb]  # (group, version)
+    if unknown := {group for group, _ in settings.from_wandb} - set(MODEL_GROUPS):
         parser.error(f"--from-wandb: no group {', '.join(sorted(unknown))}; the groups: {', '.join(MODEL_GROUPS)}")
+    if len(set(settings.from_wandb)) < len(settings.from_wandb):
+        parser.error("--from-wandb: a version is given twice")
     return settings
+
+def version_names(settings: argparse.Namespace, group: str, version: str) -> dict[str, str]:
+    """The models of a group from W&B, by the name they get in this run: their own, or "<version>: <model>" when the
+    group is given more than once."""
+    repeated = [g for g, _ in settings.from_wandb].count(group) > 1
+    return {f"{version}: {m}" if repeated else m: m for m in models_of(group, settings.weather)}
 
 def forecast_groups(groups: list[str], inputs: dict[str, RegionInputs],
                     weather: bool) -> tuple[dict[str, list[Prediction]], dict[str, float]]:
@@ -63,9 +76,13 @@ def forecast_groups(groups: list[str], inputs: dict[str, RegionInputs],
 
 def main(argv=None):
     settings = parse_settings(argv)
-    groups = [group for group in MODEL_GROUPS if group in settings.groups or group in settings.from_wandb]
+    loaded_groups = {group for group, _ in settings.from_wandb}
+    groups = [group for group in MODEL_GROUPS if group in settings.groups or group in loaded_groups]
     run_name = "benchmark" + ("_weather" if settings.weather else "")
-    models = [model for group in groups for model in models_of(group, settings.weather)]
+    models = [model for group in groups
+              for model in ([n for g, v in settings.from_wandb if g == group for n in version_names(settings, g, v)]
+                            if group in loaded_groups else models_of(group, settings.weather))]
+    plots.show_too(run_name, [n for g, v in settings.from_wandb for n, m in version_names(settings, g, v).items() if n != m])
     utils.use_data(settings.data, settings.regions, settings.weather)
     regions = utils.find_regions(settings.regions, weather=settings.weather)
     print(f"{run_name}: {', '.join(models)}\n{len(regions)} regions: {', '.join(regions)}", flush=True)
@@ -76,15 +93,17 @@ def main(argv=None):
     for region in regions:                      # before the slow step, so that data a model cannot use shows up straight away
         inputs[region] = load_inputs(region, settings)
         print(f"    {region}: {progress_line(inputs[region])}", flush=True)
-    loaded = {}                                 # before training too, so that forecasts that do not fit stop the run straight away
-    for group, version in settings.from_wandb.items():
+    loaded = []                                 # before training too, so that forecasts that do not fit stop the run straight away
+    for group, version in settings.from_wandb:
         folder = tracker.download_forecasts(f"forecasts-{group}{'_weather' if settings.weather else ''}:{version}")
-        loaded[group] = {region: utils.load_forecasts(folder / f"{region}_forecasts.csv", inputs[region],
-                                                      models_of(group, settings.weather)) for region in inputs}
-    predictions, seconds = forecast_groups([g for g in groups if g not in loaded], inputs, settings.weather)
-    for by_region in loaded.values():
-        for region, prediction in by_region.items():
-            predictions[region].append(prediction)
+        names = version_names(settings, group, version)                                 # name in this run -> saved name
+        for region in inputs:
+            saved = utils.load_forecasts(folder / f"{region}_forecasts.csv", inputs[region], list(names.values()))
+            loaded.append((region, Prediction({n: saved.forecasts[m] for n, m in names.items()},
+                                              {n: saved.quantiles[m] for n, m in names.items() if m in saved.quantiles})))
+    predictions, seconds = forecast_groups([g for g in groups if g not in loaded_groups], inputs, settings.weather)
+    for region, prediction in loaded:
+        predictions[region].append(prediction)
 
     runs = {}
     for region, region_inputs in inputs.items():

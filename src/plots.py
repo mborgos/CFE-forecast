@@ -220,6 +220,17 @@ FIGURES = {
     "benchmark_weather": Figures(example=BENCHMARK_WX, regions=BENCHMARK_WX, hour_ahead=BENCHMARK_WX, hour_of_day=BENCHMARK_WX),
 }
 
+VERSION_COLORS = ["#984ea3", "#4daf4a", "#a65628", "#e7298a", "#666666", "#e6ab02"]     # away from the naive models' blue and orange
+
+def show_too(run_name: str, models: list[str]):
+    """Adds models to every figure of run_name that shows chosen models, each in a colour of its own: the versions of a
+    group that benchmark.py --from-wandb compares, e.g. "v1: Chronos-2" and "v2: Chronos-2"."""
+    for i, model in enumerate(models):
+        COLORS.setdefault(model, VERSION_COLORS[i % len(VERSION_COLORS)])
+    figures = FIGURES[run_name]
+    FIGURES[run_name] = figures._replace(**{field: chosen + tuple(models) for field, chosen in figures._asdict().items()
+                                            if field in ("example", "regions", "hour_ahead", "hour_of_day") and chosen is not None})
+
 def save_figures(run_name: str, runs: dict[str, Run], models: list[str], summary: pd.DataFrame,
                  by_hour: dict[str, pd.DataFrame], out_dir: Path):
     """Draw and save the figures of a run. models: the models scored, in order; summary: utils.summary_table;
