@@ -162,6 +162,7 @@ def main(argv=None):
                                params={settings.group: utils.load_config(settings.group)})
     runs, details = forecast_regions(settings, run_name, regions, models, tracker)
     report_runs(run_name, settings.weather, runs, models, details)
+    tracker.upload_forecasts(run_name, runs, models)
     tracker.finish()
 
 if __name__ == "__main__":

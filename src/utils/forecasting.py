@@ -35,8 +35,8 @@ class Run(NamedTuple):
 # --- Saved forecasts --------------------------------------------------------------------------
 # With --save-forecasts, main.py and benchmark.py save one table per region, with one row per forecast start and hour
 # ahead: the forecast start, target time, hours ahead and actual %CFE, then one column per model and, for the models
-# with quantiles, "<model> q0.1" and "<model> q0.9". The median is the model's own column. The tables are an output
-# only: no run reads them.
+# with quantiles, "<model> q0.1" and "<model> q0.9". The median is the model's own column. With --wandb, main.py also
+# uploads them to W&B, where benchmark.py --from-wandb reads them with load_forecasts.
 
 def forecasts_path(run_name: str, region: str) -> Path:
     return results_dir(run_name) / "forecasts" / f"{region}_forecasts.csv"
@@ -44,7 +44,8 @@ def forecasts_path(run_name: str, region: str) -> Path:
 def quantile_column(model: str, alpha: float) -> str:
     return model if alpha == 0.5 else f"{model} q{alpha:g}"
 
-def save_forecasts(run_name: str, run: Run):
+def save_forecasts(run_name: str, run: Run, path: Path | None = None):
+    """Save the forecasts of run to path (default: forecasts_path)."""
     starts = run.inputs.starts
     table = pd.DataFrame({"forecast start": np.repeat(starts, HORIZON_HOURS),
                           "target time": cfe_data.target_times(starts),
@@ -56,4 +57,27 @@ def save_forecasts(run_name: str, run: Run):
         for j, alpha in enumerate(QUANTILES):
             if alpha != 0.5:
                 table[quantile_column(model, alpha)] = q[..., j].ravel()
-    save_table(table, forecasts_path(run_name, run.inputs.region), index=False, float_format="%.3f")
+    save_table(table, path or forecasts_path(run_name, run.inputs.region), index=False, float_format="%.3f")
+
+def load_forecasts(path: Path, inputs: RegionInputs, models: list[str]) -> Prediction:
+    """The forecasts of models in a table of save_forecasts, with quantiles for the models that have them. Stops when the
+    table is missing, lacks a model or is for other test windows than those of inputs (another --start or --end, or
+    other data)."""
+    if not path.exists():
+        raise SystemExit(f"No forecasts for {inputs.region}: {path} is missing.")
+    table = pd.read_csv(path, parse_dates=["forecast start"])
+    if missing := [m for m in models if m not in table.columns]:
+        raise SystemExit(f"{path} has no forecasts of {', '.join(missing)}.")
+    shape = inputs.actual.shape                                                 # (forecast, hour ahead)
+    same = (len(table) == inputs.actual.size
+            and (table["forecast start"].to_numpy()[::HORIZON_HOURS] == inputs.starts.to_numpy()).all()
+            and np.allclose(table["actual"].to_numpy().reshape(shape), inputs.actual, atol=1e-3, equal_nan=True))
+    if not same:
+        raise SystemExit(f"{path} is for other test windows than these: other data, --start or --end.")
+    forecasts = {m: table[m].to_numpy().reshape(shape) for m in models}
+    quantiles = {}
+    for m in models:
+        columns = [quantile_column(m, alpha) for alpha in QUANTILES]
+        if set(columns) <= set(table.columns):
+            quantiles[m] = table[columns].to_numpy().reshape(*shape, len(QUANTILES))
+    return Prediction(forecasts, quantiles)

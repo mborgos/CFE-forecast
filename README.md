@@ -84,6 +84,7 @@ python src/main.py xgboost --no-weather     # on electricity data alone
 python src/benchmark.py                               # every model, without and with weather
 python src/benchmark.py --no-weather                  # every model, on electricity data alone
 python src/benchmark.py --groups xgboost lightgbm     # the models of these groups only
+python src/benchmark.py --from-wandb xgboost tft:v3   # these groups' forecasts from W&B, the others trained
 ```
 
 It trains the groups one after another on the same regions and test windows, keeps their forecasts in memory, and then scores all the models together. It prints the tables of a group run for all of them, then two rankings: every model by its MAE (mean over regions, against the best naive baseline, and the number of regions where it beats that baseline and where it is the best model), and the models with quantiles by their pinball loss.
@@ -123,8 +124,11 @@ A run holds:
 - **data size:** the `data/regions` table, with for each region the hours in the training, validation and test periods, the number of test forecasts and the model's note from the progress line (e.g. the trees early stopping chose), plus the missing GFS runs and the % of test hours without weather when the weather is used; and its totals in the config (`data.train_hours` etc., also columns of the project's runs table);
 - **figures:** the PNGs at the top of the run's results folder, under `figures/` in the run's Charts tab;
 - **scores:** the CSV tables at the top of the run's results folder (`scores_by_day.csv` and the others in [Output](#output)), as files in `results/` in the run's Files tab. They get no charts.
+- **forecasts** (`main.py` only): the test forecasts of every region, as a new version of the artifact `forecasts-<group>_weather` (or `forecasts-<group>` with `--no-weather`), in the same tables as `--save-forecasts`.
 
-The per-region charts in `by_region/` and the forecasts of `--save-forecasts` are not uploaded: they are only in the results folder.
+`benchmark.py --from-wandb GROUP[:VERSION]` takes a group's forecasts from that artifact instead of training it: the latest version, or `VERSION`, such as `v3` or an alias added on W&B. It stops if they are for other test windows (other data, `--start` or `--end`) or lack a region. It needs `wandb login`, but not `--wandb`; with `--wandb`, the benchmark run records which versions it used.
+
+The per-region charts in `by_region/` are not uploaded: they are only in the results folder.
 
 To try things without filling the team project, set `WANDB_PROJECT=<your-own-project>`. Details are in `src/tracking.py`.
 

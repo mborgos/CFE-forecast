@@ -1,4 +1,5 @@
-"""Logging a run to Weights & Biases, with --wandb: its setup, how much data it used, its main figures and its tables.
+"""Logging a run to Weights & Biases, with --wandb: its setup, how much data it used, its main figures and its tables,
+and for main.py its test forecasts, as the artifact forecasts-<run>, which benchmark.py --from-wandb can use.
 
 Runs go to the team's project ENTITY/PROJECT, at https://forge.coreweave.com/wandb/MIMUW_TEAMPROJECT/cfe-forecast,
 """
@@ -42,7 +43,7 @@ class Tracker:
                   | {"regions": regions, "models": models}
                   | {name.lower(): getattr(utils, name) for name in SHARED}
                   | {"data_revision": utils.data_dir().name} | (params or {}))
-        self.run = wandb.init(entity=os.environ.get("WANDB_ENTITY", ENTITY), project=os.environ.get("WANDB_PROJECT", PROJECT),
+        self.run = wandb.init(entity=entity(), project=project(),
                               job_type=out_dir.name, notes=settings.wandb_notes, config=config,
                               name=settings.wandb_name or run_name(out_dir.name, settings, regions, label or " + ".join(models)),
                               dir=os.environ.get("WANDB_DIR", utils.ROOT))
@@ -84,6 +85,36 @@ class Tracker:
                 # a copy in the run's own folder, so that out_dir can be deleted before an offline run is synced
                 self.run.save(shutil.copy(table, files), base_path=self.run.dir, policy="now", glob=False)
         self.run.finish()
+
+    def upload_forecasts(self, run: str, runs: dict[str, utils.Run], models: list[str]):
+        """Uploads the test forecasts of every region as a new version of the artifact forecasts-<run>, e.g.
+        forecasts-xgboost_weather: one table per region, as with --save-forecasts."""
+        if self.run is None:
+            return
+        folder = Path(self.run.dir) / "forecasts"
+        for region, region_run in runs.items():
+            utils.save_forecasts(run, region_run, folder / f"{region}_forecasts.csv")
+        artifact = wandb.Artifact(f"forecasts-{run}", type="forecasts", metadata={
+            "models": models, "regions": list(runs), "start": self.run.config.get("start"), "end": self.run.config.get("end"),
+            "data_revision": self.run.config.get("data_revision")})
+        artifact.add_dir(str(folder))
+        self.run.log_artifact(artifact)
+
+    def download_forecasts(self, name: str) -> Path:
+        """Downloads a version of a forecasts artifact, e.g. "forecasts-xgboost_weather:latest", and returns its folder.
+        With --wandb the run records that it used it."""
+        path = f"{entity()}/{project()}/{name}"
+        artifact = self.run.use_artifact(path) if self.run is not None else wandb.Api().artifact(path)
+        print(f"    {name}: version {artifact.version} of {artifact.created_at}, {', '.join(artifact.metadata.get('models', []))}",
+              flush=True)
+        return Path(artifact.download())
+
+
+def entity() -> str:
+    return os.environ.get("WANDB_ENTITY", ENTITY)
+
+def project() -> str:
+    return os.environ.get("WANDB_PROJECT", PROJECT)
 
 
 def run_name(run: str, settings: argparse.Namespace, regions: list[str], label: str) -> str:

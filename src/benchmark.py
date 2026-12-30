@@ -4,9 +4,11 @@ Train every group of models and compare all the models with each other.
     python src/benchmark.py                               every model, without and with the weather
     python src/benchmark.py --no-weather                  every model, on electricity data alone
     python src/benchmark.py --groups xgboost lightgbm     the models of these groups only
+    python src/benchmark.py --from-wandb xgboost tft:v3   the forecasts of these groups from W&B, the others trained
 
-Every forecast is made in this run and kept in memory until the models are scored together: nothing is read from
-results/. The groups and the other options are those of main.py, which trains and scores one group.
+Every forecast is made in this run and kept in memory until the models are scored together, except those of the groups
+of --from-wandb: the forecasts that `main.py <group> --wandb` uploaded, checked to be for the same test windows. Nothing
+is read from results/. The groups and the other options are those of main.py, which trains and scores one group.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -24,8 +26,15 @@ def parse_settings(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train every group of 7-day %CFE forecast models and compare all the models.")
     parser.add_argument("--groups", nargs="+", choices=list(MODEL_GROUPS), default=list(MODEL_GROUPS), metavar="GROUP",
                         help=f"groups to train and compare: {', '.join(MODEL_GROUPS)} (default: all)")
+    parser.add_argument("--from-wandb", nargs="+", default=[], metavar="GROUP[:VERSION]",
+                        help="groups whose forecasts are taken from W&B instead of trained: the latest version uploaded by "
+                             "`main.py <group> --wandb`, or VERSION, e.g. tft:v3 or an alias given on W&B")
     add_options(parser)
-    return parse(parser, argv)
+    settings = parse(parser, argv)
+    settings.from_wandb = dict((item.split(":", 1) + ["latest"])[:2] for item in settings.from_wandb)    # group -> version
+    if unknown := set(settings.from_wandb) - set(MODEL_GROUPS):
+        parser.error(f"--from-wandb: no group {', '.join(sorted(unknown))}; the groups: {', '.join(MODEL_GROUPS)}")
+    return settings
 
 def forecast_groups(groups: list[str], inputs: dict[str, RegionInputs],
                     weather: bool) -> tuple[dict[str, list[Prediction]], dict[str, float]]:
@@ -54,7 +63,7 @@ def forecast_groups(groups: list[str], inputs: dict[str, RegionInputs],
 
 def main(argv=None):
     settings = parse_settings(argv)
-    groups = [group for group in MODEL_GROUPS if group in settings.groups]
+    groups = [group for group in MODEL_GROUPS if group in settings.groups or group in settings.from_wandb]
     run_name = "benchmark" + ("_weather" if settings.weather else "")
     models = [model for group in groups for model in models_of(group, settings.weather)]
     utils.use_data(settings.data, settings.regions, settings.weather)
@@ -67,7 +76,15 @@ def main(argv=None):
     for region in regions:                      # before the slow step, so that data a model cannot use shows up straight away
         inputs[region] = load_inputs(region, settings)
         print(f"    {region}: {progress_line(inputs[region])}", flush=True)
-    predictions, seconds = forecast_groups(groups, inputs, settings.weather)
+    loaded = {}                                 # before training too, so that forecasts that do not fit stop the run straight away
+    for group, version in settings.from_wandb.items():
+        folder = tracker.download_forecasts(f"forecasts-{group}{'_weather' if settings.weather else ''}:{version}")
+        loaded[group] = {region: utils.load_forecasts(folder / f"{region}_forecasts.csv", inputs[region],
+                                                      models_of(group, settings.weather)) for region in inputs}
+    predictions, seconds = forecast_groups([g for g in groups if g not in loaded], inputs, settings.weather)
+    for by_region in loaded.values():
+        for region, prediction in by_region.items():
+            predictions[region].append(prediction)
 
     runs = {}
     for region, region_inputs in inputs.items():
