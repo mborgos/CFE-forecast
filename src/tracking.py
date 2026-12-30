@@ -101,13 +101,13 @@ class Tracker:
         self.run.log_artifact(artifact)
 
     def download_forecasts(self, name: str) -> Path:
-        """Downloads a version of a forecasts artifact, e.g. "forecasts-xgboost_weather:latest", and returns its folder.
-        With --wandb the run records that it used it."""
+        """Downloads a version of a forecasts artifact, e.g. "forecasts-xgboost_weather:latest", to
+        results/wandb_forecasts/<name>-<version>, and returns that folder. With --wandb the run records that it used it."""
         path = f"{entity()}/{project()}/{name}"
         artifact = self.run.use_artifact(path) if self.run is not None else wandb.Api().artifact(path)
         print(f"    {name}: version {artifact.version} of {artifact.created_at}, {', '.join(artifact.metadata.get('models', []))}",
               flush=True)
-        return Path(artifact.download())
+        return Path(artifact.download(root=str(utils.RESULTS_DIR / "wandb_forecasts" / artifact.name.replace(":", "-"))))
 
 
 def entity() -> str:
